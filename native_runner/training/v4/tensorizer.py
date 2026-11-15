@@ -761,11 +761,17 @@ class UniversalObservationTensorizerV4:
                         self._opponent_revealed[cid] = None
                     else:
                         self._opponent_revealed_overflow += 1
-        unknown_reveals = sorted(
-            card_id for card_id in self._opponent_revealed if self.catalog.vocab_id(card_id) == UNKNOWN_CARD_VOCAB_ID
-        )
+        # 目录外敌卡（新卡/漏卡）不再打挂整脑：从可见集合剔除并入
+        # unknown 尾槽——模型看到 N 张已知名卡 + 余量未知（2026-11-15
+        # 实测敌出 26000107 全场连环 brain_down）。
+        unknown_reveals = {
+            card_id for card_id in self._opponent_revealed
+            if self.catalog.vocab_id(card_id) == UNKNOWN_CARD_VOCAB_ID
+        }
         if unknown_reveals:
-            raise ValueError(f"global card catalog is missing public opponent cards: {unknown_reveals}")
+            self._opponent_revealed = {
+                cid: v for cid, v in self._opponent_revealed.items()
+                if cid not in unknown_reveals}
         visible = tuple(
             sorted(
                 self._opponent_revealed, key=lambda card_id: self._vocab_id(card_id, context="public opponent card")
