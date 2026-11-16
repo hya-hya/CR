@@ -93,6 +93,11 @@ class NativeObsEnv:
         self.env._rich_snapshot_for = self._synth_snapshot  # type: ignore[method-assign]
         self._us = 0
         self._gen = 0
+        from collections import deque
+        self._hand_hist = deque(maxlen=10)
+        self._last_tick = 0
+        self._seen_enemy_plays: set[int] = set()
+        self._prev_raw: Mapping[str, Any] | None = None
 
     def begin(self, episode_config: Any, us_side: int, *, episode_id: str) -> None:
         """开局复位——镜像 reset() 的全部观测态初始化（除引擎 I/O）。"""
@@ -176,6 +181,9 @@ class NativeObsEnv:
         env._initial_tower_hp.clear()
         env._primed = False
         self._us = int(us_side)
+        self._hand_hist.clear()  # (tick, owner0_hand_tuple) 最近几帧，供出牌注入反查
+        self._seen_enemy_plays.clear()
+        self._prev_raw = None
 
     def observe(self, raw: Mapping[str, Any], *, us_side: int | None = None):
         """采集帧 JSON → ObservationV1（原版 env.observe）。
@@ -209,8 +217,39 @@ class NativeObsEnv:
                 cost = getattr(spec, "elixir_cost", None) if spec is not None else None
                 if cost is not None:
                     nc["cost"] = int(cost)
+        self._last_tick = int(raw.get("tick") or 0)
+        p0 = _player(raw, 0)
+        self._hand_hist.append((self._last_tick, tuple(p0.get("hand") or ())))
         self.env._raw = raw
-        if not self.env._primed:
+        env = self.env
+        if env._primed and self._prev_raw is not None \
+                and int(raw["tick"]) > int(self._prev_raw["tick"]):
+            # 训练侧 act() 的每帧管线整体镜像：consume→信念→pending 结案→
+            # 事件派生→terminal。envelope 全空时各 consume 直接早退，
+            # _derive_events 用前后 raw 差分推导战斗事件（训练同款）。
+            before = self._prev_raw
+            ctx = env._rich_context(raw)
+            env._consume_native_public_card_plays(ctx)
+            env._consume_native_phase_events(ctx)
+            vis = env._consume_native_visibility_events(ctx)
+            env._consume_native_remaining_events(ctx)
+            env._consume_native_combat_events(ctx)
+            bt, at = int(before["tick"]), int(raw["tick"])
+            env._update_beliefs(bt, at)
+            resolved = env._resolve_pending(
+                raw, int(time.time() * 1000), native_public_card_plays=())
+            env._resolve_pending_abilities(
+                raw, int(time.time() * 1000), rich_context=ctx)
+            env._derive_events(before, raw, rich_context=ctx,
+                               exact_native_visibility=vis,
+                               resolved_pending=resolved)
+            towers_now = env._extract_towers(raw)
+            term = env._terminal(raw, towers_now)
+            env._terminated = term.ended
+            env._truncated = (not term.ended
+                              and env._canonical_tick(at) >= env.max_battle_ticks)
+        self._prev_raw = raw
+        if not env._primed:
             # reset() 首帧绑定块整体镜像：6 塔不齐（加载/残影）时返回
             # None 等下一帧，不产半成品 ObservationV1。
             try:
@@ -253,6 +292,38 @@ class NativeObsEnv:
             env._last_potential = {o: env._potential(o, initial_towers) for o in env.possible_agents}
             env._last_rewards = {0: 0.0, 1: 0.0}
             env._primed = True
+            # 首帧既有敌方实体当初始状态种子，不算出牌
+            for o in raw.get("objects") or []:
+                if not o.get("null") and int(o.get("owner") or 0) == 1:
+                    nid = int(o.get("nativeObjectId") or 0)
+                    if nid:
+                        self._seen_enemy_plays.add(nid)
+        # 敌方出牌事件合成：新敌方实体（owner=1、cardId>0）→ action_executed，
+        # 对齐训练侧公开出牌事件流（revealed+事件窗）。无实体法术漏检=
+        # 外部边界；圣水记账在 belief/直读圣水里仍然精确。
+        for o in raw.get("objects") or []:
+            if o.get("null") or int(o.get("owner") or 0) != 1:
+                continue
+            cid = int(o.get("cardId") or 0)
+            nid = int(o.get("nativeObjectId") or 0)
+            if cid <= 0 or not nid or nid in self._seen_enemy_plays:
+                continue
+            self._seen_enemy_plays.add(nid)
+            self.env._revealed[1].add(cid)
+            self.env._emit_event(
+                tick=self.env._canonical_tick(int(raw["tick"])),
+                event_type="action_executed",
+                owner=1,
+                card_id=cid,
+                position=(float(o.get("x") or 0), float(o.get("y") or 0)),
+                data={
+                    "source": "entity_spawn_external",
+                    "visible_card_id": cid,
+                    "effective_card_id": cid,
+                    "native_effective_card_id": cid,
+                    "native_object_id": nid,
+                },
+            )
         return self.env.observe(owner=us)
 
     # ------------------------------------------------ synthetic snapshot
@@ -345,6 +416,73 @@ class NativeObsEnv:
             remaining_runtime=None,
             tower_troop_runtime=None,
         )
+
+
+    # ------------------------------------------------ pending injection
+    def note_own_play(self, card_id: int, *, x: int | None = None,
+                      y: int | None = None, now_ms: int | None = None) -> bool:
+        """bot 确认出牌（点按已核验）→ 注入训练同款 _PendingRecord。
+
+        与训练侧一致：queued 态进入 ObservationV1.pending_actions 且其
+        cost 占用圣水额度；env 自带的 reconcile（手牌同位同卡消失=
+        executed、仍在=rejected）在后续 observe() 自动结案。
+        """
+        from native_runner.battle_env import _PendingRecord
+        from native_runner.contracts import ActionV1, ActionKind, TargetKind
+        card_id = int(card_id)
+        # 在最近手牌快照里找该卡的 handIndex/deckSlot/cardParameter
+        hit = None
+        for _tk, hand in reversed(self._hand_hist):
+            for c in hand:
+                if int(c.get("cardId") or 0) == card_id:
+                    hit = c
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            return False
+        spec = self.env.card_specs.get(card_id)
+        cost = int(getattr(spec, "elixir_cost", 0) or 0)
+        ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        grid_ok = x is not None and y is not None and \
+            0 <= int(x) < 18 and 0 <= int(y) < 32
+        # building 类 pending 必走 _world_target——无格子坐标注入会断言
+        # 崩；宁可不注入也不产坏 obs。
+        if not grid_ok and spec is not None and getattr(spec.kind, "value", "") == "building":
+            return False
+        action = ActionV1(
+            owner=0,
+            kind=ActionKind.PLAY_CARD,
+            hand_slot=int(hit.get("handIndex") or 0),
+            card_id=card_id,
+            target_kind=TargetKind.GRID if grid_ok else TargetKind.NONE,
+            target_grid=(int(x), int(y)) if grid_ok else None,
+            requested_at_ms=ms,
+            generated_at_ms=ms,
+            action_id=f"live-{ms}-{card_id}",
+        )
+        self.env._pending.append(_PendingRecord(
+            action=action,
+            card_id=card_id,
+            effective_card_id=card_id,
+            native_effective_card_id=card_id,
+            requested_native_tick=self._last_tick,
+            expected_native_tick=self._last_tick + 20,
+            hand_slot=int(hit.get("handIndex") or 0),
+            # 采集帧 手牌无 cardParameter 字段（reconcile 缺省 -1）——
+            # 必须对齐否则同卡比对恒 false、pending 误报 executed。
+            card_parameter=int(hit.get("cardParameter", -1)
+                               if hit.get("cardParameter") is not None else -1),
+            deck_slot=int(hit.get("deckSlot") or 0),
+            cost=cost,
+            form_code=0,
+            native_form_code=0,
+            form_name="base",
+            requested_at_ms=ms,
+            generated_at_ms=ms,
+            inference_end_ms=ms,
+        ))
+        return True
 
 
 __all__ = ["NativeObsEnv"]
