@@ -3062,6 +3062,43 @@ class BattleEnvV1:
             or not 0 <= envelope.observation_tick <= FIRST_PLAYABLE_TICK
         ):
             return False
+        spawn_bootstrap = tuple(
+            event for event in envelope.events if event.kind == "lifetime_spawn" and event.tick == 0
+        )
+        if len(spawn_bootstrap) == 6:
+            # On the bundled 15.535.3 guest the pre-consumer pass instead
+            # captures the six canonical tower spawns.  Those facts are fully
+            # recoverable from ordinary tower state, so this pattern is an
+            # equally safe consumer baseline as long as every record is a
+            # committed, complete-context spawn of a layout tower by its
+            # owning side with no target transition attached.
+            seen: set[tuple[int, int]] = set()
+            for event in spawn_bootstrap:
+                entity = event.entity
+                position = tuple(entity.position) if entity.position else ()
+                layout_entry = TOWER_BY_POSITION.get(position)
+                if (
+                    not event.committed
+                    or not event.complete_context
+                    or not entity.validated
+                    or not entity.present
+                    or entity.native_object_id is None
+                    or entity.object_kind != 5
+                    or entity.card_id != -1
+                    or layout_entry is None
+                    or entity.owner != layout_entry[1]
+                    or event.target.validated
+                    or event.target.present
+                    or event.target_before.validated
+                    or event.target_before.present
+                    or event.target_after.validated
+                    or event.target_after.present
+                ):
+                    return False
+                if position in seen:
+                    return False
+                seen.add(position)
+            return seen == set(TOWER_BY_POSITION)
         bootstrap = tuple(event for event in envelope.events if event.kind == "tower_aggro_acquire" and event.tick == 0)
         if len(bootstrap) not in {6, 12}:
             return False

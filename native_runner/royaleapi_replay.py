@@ -58,7 +58,7 @@ POLICY_ACTION_STREAM_VERSION = "royaleapi-policy-action-stream.v1"
 POLICY_EPISODE_CONFIG_VERSION = "royaleapi-policy-episode-config.v1"
 DEFAULT_NATIVE_GAME_MODE_ID = 72_000_006
 DEFAULT_NATIVE_ARENA_ID = 54_000_001
-DEFAULT_NATIVE_LOCATION_ID = 15_000_199
+DEFAULT_NATIVE_LOCATION_ID = int(setting("CR_NATIVE_LOCATION_ID", "15000199"))
 # Verified in the v15.535.13 stock renderer against the Classic Challenge
 # capture: Arena_Legendary resolves to the legacy gray-stone PvP_champion scene.
 CLASSIC_CHALLENGE_GAME_MODE_ID = 72_000_009
