@@ -88,6 +88,10 @@ def episode_for_matchup_v4(matchup: ScheduledMatchupV4, environment: Environment
             "owner0_name": f"PPO-{matchup.policy_matchup}-0",
             "owner1_name": f"PPO-{matchup.policy_matchup}-1",
             "end_tick": environment.max_battle_ticks,
+            # The shipped engine build resolves bundled content 15.535.3,
+            # which has no location 15000199 (fixture arena under the pinned
+            # 15.535.86 update); 15000000 is the resolvable bundled arena.
+            "location": 15000000,
             "ppo_match_sequence": matchup.sequence,
             "ppo_match_category": matchup.category,
             "ppo_deck0_id": matchup.deck0.deck_id,
