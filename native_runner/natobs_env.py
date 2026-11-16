@@ -97,6 +97,8 @@ class NativeObsEnv:
         self._hand_hist = deque(maxlen=10)
         self._last_tick = 0
         self._seen_enemy_plays: set[int] = set()
+        self._prev_enemy_nids: set[int] = set()
+        self._seen_enemy_spell_ticks: dict[int, set[int]] = {}
         self._prev_raw: Mapping[str, Any] | None = None
 
     def begin(self, episode_config: Any, us_side: int, *, episode_id: str) -> None:
@@ -183,6 +185,8 @@ class NativeObsEnv:
         self._us = int(us_side)
         self._hand_hist.clear()  # (tick, owner0_hand_tuple) 最近几帧，供出牌注入反查
         self._seen_enemy_plays.clear()
+        self._prev_enemy_nids.clear()
+        self._seen_enemy_spell_ticks.clear()
         self._prev_raw = None
 
     def observe(self, raw: Mapping[str, Any], *, us_side: int | None = None):
@@ -222,6 +226,7 @@ class NativeObsEnv:
         self._hand_hist.append((self._last_tick, tuple(p0.get("hand") or ())))
         self.env._raw = raw
         env = self.env
+        prev_raw = self._prev_raw  # 帧管线会覆盖 _prev_raw，法术推断要用旧的
         if env._primed and self._prev_raw is not None \
                 and int(raw["tick"]) > int(self._prev_raw["tick"]):
             # 训练侧 act() 的每帧管线整体镜像：consume→信念→pending 结案→
@@ -299,13 +304,15 @@ class NativeObsEnv:
                     if nid:
                         self._seen_enemy_plays.add(nid)
         # 敌方出牌事件合成：新敌方实体（owner=1、cardId>0）→ action_executed，
-        # 对齐训练侧公开出牌事件流（revealed+事件窗）。无实体法术漏检=
-        # 外部边界；圣水记账在 belief/直读圣水里仍然精确。
+        # 对齐训练侧公开出牌事件流（revealed+事件窗）。
+        fresh_nids: set[int] = set()
         for o in raw.get("objects") or []:
             if o.get("null") or int(o.get("owner") or 0) != 1:
                 continue
             cid = int(o.get("cardId") or 0)
             nid = int(o.get("nativeObjectId") or 0)
+            if nid:
+                fresh_nids.add(nid)
             if cid <= 0 or not nid or nid in self._seen_enemy_plays:
                 continue
             self._seen_enemy_plays.add(nid)
@@ -324,6 +331,50 @@ class NativeObsEnv:
                     "native_object_id": nid,
                 },
             )
+        # 敌方法术推断：elixir 大额掉落 + 窗口内无新实体 = 无实体牌。
+        # 候选=敌方卡组里 cost≈drop 且 kind=spell 的卡；唯一命中才发
+        # 事件（歧义宁可漏报不错报——错卡污染 belief 比缺事件更伤）。
+        if prev_raw is not None and env._primed:
+            pe = _player(prev_raw, 1).get("elixirRaw")
+            ce = _player(raw, 1).get("elixirRaw")
+            new_ent = bool(fresh_nids - self._prev_enemy_nids)
+            if isinstance(pe, int) and isinstance(ce, int):
+                drop = (pe - ce) / 10_000.0
+                if 1.0 <= drop <= 10.0 and not new_ent:
+                    # 优先内存直读的真敌方卡组；没有才退回 episode 卡组
+                    deck_cards = [
+                        int(c.get("cardId") or 0)
+                        for c in (_player(raw, 1).get("deck") or ())
+                        if int(c.get("cardId") or 0) > 0]
+                    if not deck_cards and env.match_config is not None:
+                        deck_cards = list(env.match_config.deck1)
+                    cands = [
+                        c for c in deck_cards
+                        if self.env.card_specs.get(c) is not None
+                        and getattr(self.env.card_specs[c].kind, "value", "") == "spell"
+                        and self.env.card_specs[c].elixir_cost is not None
+                        and abs(float(self.env.card_specs[c].elixir_cost) - drop) < 0.51
+                    ]
+                    if len(cands) == 1 and cands[0] not in self._seen_enemy_spell_ticks.get(
+                            int(raw["tick"]) // 22, set()):
+                        cid = int(cands[0])
+                        self._seen_enemy_spell_ticks.setdefault(
+                            int(raw["tick"]) // 22, set()).add(cid)
+                        self.env._revealed[1].add(cid)
+                        self.env._emit_event(
+                            tick=self.env._canonical_tick(int(raw["tick"])),
+                            event_type="action_executed",
+                            owner=1,
+                            card_id=cid,
+                            data={
+                                "source": "elixir_drop_inferred",
+                                "visible_card_id": cid,
+                                "effective_card_id": cid,
+                                "native_effective_card_id": cid,
+                                "elixir_drop": drop,
+                            },
+                        )
+        self._prev_enemy_nids = fresh_nids
         return self.env.observe(owner=us)
 
     # ------------------------------------------------ synthetic snapshot
