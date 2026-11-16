@@ -2557,7 +2557,7 @@ class NativeClashEnv:
         self._persistent_transport_supported = True
         return
 
-    def _request(self, command: str, *, _read_retry_count: int = 2) -> dict[str, Any]:
+    def _request(self, command: str, *, _read_retry_count: int = 40) -> dict[str, Any]:
         with self._lock:
             try:
                 if self._persistent_transport_requested and self._persistent_transport_supported is not False:
@@ -2593,7 +2593,7 @@ class NativeClashEnv:
                 if self._persistent_transport_supported is False:
                     return self._request(command, _read_retry_count=_read_retry_count)
                 if self._read_only_request(command) and _read_retry_count > 0:
-                    time.sleep(0.002)
+                    time.sleep(min(0.05, 0.002 * (40 - _read_retry_count + 1)))
                     return self._request(command, _read_retry_count=_read_retry_count - 1)
                 if isinstance(error, RunnerError):
                     raise
@@ -2602,7 +2602,7 @@ class NativeClashEnv:
             result = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             if self._read_only_request(command) and _read_retry_count > 0:
-                time.sleep(0.002)
+                time.sleep(min(0.05, 0.002 * (40 - _read_retry_count + 1)))
                 return self._request(command, _read_retry_count=_read_retry_count - 1)
             raise RunnerError(f"invalid native runner response to {command!r}") from error
         if not result.get("ok"):
@@ -3245,7 +3245,7 @@ class ResidentNativeClashEnv(NativeClashEnv):
     def _raw_request(self, command: str, *, _read_retry_count: int = 2) -> dict[str, Any]:
         return super()._request(command, _read_retry_count=_read_retry_count)
 
-    def _request(self, command: str, *, _read_retry_count: int = 2) -> dict[str, Any]:
+    def _request(self, command: str, *, _read_retry_count: int = 40) -> dict[str, Any]:
         if self._resident_closed:
             raise RunnerError("resident native environment is closed")
         # Attestation and touch/render diagnostics describe the one process,

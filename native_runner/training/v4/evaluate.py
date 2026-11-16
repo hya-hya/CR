@@ -26,6 +26,7 @@ def evaluate(
     output,
     host=DEFAULT_HOST,
     port=DEFAULT_PORT,
+    ruleset_id=None,
     device="cpu",
     sample=False,
 ):
@@ -39,6 +40,7 @@ def evaluate(
     native.public_card_play_events_from_combat_ring = True
     environment = BattleEnvV1(
         native=native,
+        ruleset_id=ruleset_id,
         card_catalog=bundle.native_card_catalog,
         semantic_subset_contract=bundle.semantic_subset_contract,
         effect_catalog=RuntimeEffectCatalog.from_catalog(bundle.native_effect_catalog),
@@ -163,6 +165,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--sample", action="store_true")
+    parser.add_argument("--ruleset-id", default=None)
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args(argv)
     config = json.loads(args.match_config.read_text(encoding="utf-8")) if args.match_config else {}
@@ -180,6 +183,7 @@ def main(argv=None):
         port=args.port,
         device=args.device,
         sample=args.sample,
+        ruleset_id=args.ruleset_id,
     )
     return 0
 
