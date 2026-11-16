@@ -386,6 +386,16 @@ class NativeObsEnv:
         by_key: dict = {}
         by_nid: dict = {}
         king_key: dict[int, tuple] = {}
+        # 坐标精确匹配推断目标：引擎索敌时整值复制目标坐标，航点不复制
+        pos_of: dict[tuple[int, int], tuple] = {}
+        nid2ek: dict[int, tuple] = {}
+        for o in (raw.get("objects") or []):
+            if o.get("null"):
+                continue
+            ek_pre = (int(o.get("owner") or 0), NATIVE_OBJECT_ID_ENTITY_KEY_TAG,
+                      int(o.get("nativeObjectId") or 0))
+            pos_of[(int(o.get("x") or 0), int(o.get("y") or 0))] = ek_pre
+            nid2ek[ek_pre[2]] = ek_pre
         for o in (raw.get("objects") or []):
             if o.get("null"):
                 objects.append(None)
@@ -394,6 +404,16 @@ class NativeObsEnv:
             nid = int(o.get("nativeObjectId") or 0)
             ek = (owner, NATIVE_OBJECT_ID_ENTITY_KEY_TAG, nid)
             card = int(o.get("cardId") or 0)
+            # targetOid（采集帧 指针解析命中=validated）；
+            # 否则 targetX/Y 精确匹配他实体坐标（推断，不置 validated）
+            tkey, tval = None, False
+            if o.get("targetOid"):
+                tkey = nid2ek.get(int(o["targetOid"]))
+                tval = tkey is not None
+            if tkey is None:
+                cand = pos_of.get((int(o.get("targetX") or -1), int(o.get("targetY") or -1)))
+                if cand is not None and cand != ek:
+                    tkey = cand
             item = RichObjectTelemetry(
                 slot=int(o.get("slot") or len(objects)),
                 native_object_id=nid,
@@ -403,10 +423,11 @@ class NativeObsEnv:
                 secondary_index=int(o.get("secondaryIndex") or 0),
                 card_id=card,
                 data_global_id=None,
-                shield_current=None,
-                shield_maximum=None,
-                target_entity_key=None,
-                target_entity_validated=False,
+                # 采集帧 直读 comp[2]+0x28/+0x2c（探针同位），无盾时缺省
+                shield_current=(int(o["shield"]) if o.get("shield") is not None else None),
+                shield_maximum=(int(o["maxShield"]) if o.get("maxShield") is not None else None),
+                target_entity_key=tkey,
+                target_entity_validated=tval,
                 attack_sequence_stage=None,
                 active_effects=None,
                 invisible_count=None,
