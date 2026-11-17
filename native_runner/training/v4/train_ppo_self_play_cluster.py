@@ -57,6 +57,15 @@ SPECIAL_TOWER_RUNTIME_IDS = frozenset((159_000_002, 159_000_004))
 WANDB_PROJECT = "cr-ai-ppo"
 
 
+def _lr_warmup_scale(update_step: int, *, resumed: bool) -> float:
+    """daybreak ADAM 预热：全新训练前 ~10 个 update 按 0.3+0.07k 爬升
+    （update_step=1 对应他的 update 0 → 0.3×lr；~update 11 到 1.0）。
+    从已有 checkpoint 续训不预热。"""
+    if resumed:
+        return 1.0
+    return min(1.0, 0.3 + 0.07 * max(0, update_step - 1))
+
+
 def _gate_temperature_for_update(update_step: int, *, start: float, end: float, anneal_updates: int) -> float:
     """Return the behavior temperature for one 1-indexed rollout update."""
 
@@ -978,6 +987,9 @@ def main() -> int:
     parser.add_argument("--unilateral-elixir-overflow-penalty", type=float, default=0.0)
     parser.add_argument("--elixir-overflow-step-penalty-cap", type=float, default=0.1)
     parser.add_argument("--clip-range", type=float, default=0.1)
+    # daybreak PPO：logits_entropy 各头求和 × 0.002（防 entropy 崩塌，
+    # loop.py 里 entropy<1.0 即报警的门也是冲它来的）。
+    parser.add_argument("--entropy-coefficient", type=float, default=0.002)
     parser.add_argument("--hog-deploy-reward", type=float, default=0.0)
     parser.add_argument("--fireball-king-activation-penalty", type=float, default=0.0)
     parser.add_argument("--hog-deploy-reward-episode-cap", type=float, default=0.1)
@@ -1525,10 +1537,14 @@ def main() -> int:
                 "continue": current_model.ppo_continue_temperature,
                 "action_mix": current_model.ppo_action_mix,
             },
-            "entropy_coefficient": 0.0,
+            "entropy_coefficient": args.entropy_coefficient,
             "inference_batch_wait_ms": 2.0,
             "capture_mode": "compact",
             "collector": "remote-segmented-cuda-graph",
+            # daybreak max_lag≈2s/3s 的等价面：本管线逐 update 同步收集
+            # （段内 barrier），不存在跨 update 的过期 rollout 队列，
+            # 陈旧度上界=单个 segment 时长——结构性满足，无需丢弃器。
+            "staleness_bound": "one-rollout-segment (synchronous per-update collection)",
             "expert_bc": expert_bc_contract,
             "wandb": {"mode": "offline", "project": WANDB_PROJECT},
         }
@@ -1543,7 +1559,7 @@ def main() -> int:
         clip_range=args.clip_range,
         value_clip_range=args.clip_range,
         value_coefficient=0.5,
-        entropy_coefficient=0.0,
+        entropy_coefficient=args.entropy_coefficient,
         max_grad_norm=args.max_grad_norm,
         target_kl=args.target_kl,
         upgo=args.upgo,
@@ -1807,6 +1823,11 @@ def main() -> int:
             # valid lane and can release the collection wrapper before optimization.
             del collected
             gc.collect()
+            # daybreak ADAM 预热：全新训练 lr 从 30% 爬升 ~10 个 update
+            # （续训不预热）；PPO 与 expert-BC 共用同一 optimizer。
+            lr_scale = _lr_warmup_scale(update_step, resumed=initial_update_step > 0)
+            for _group in optimizer.param_groups:
+                _group["lr"] = args.learning_rate * lr_scale
             # daybreak critic-only 预热：前 N 个 update 只训 value_head
             # （冻住策略参数——AdamW 对无梯度参数跳过 step）。
             critic_only = update_step <= args.critic_only_updates
