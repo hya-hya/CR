@@ -40,6 +40,9 @@ class _FakeActions:
         assert candidate_count == 1
         self.validations += 1
 
+    def to(self, _device: str) -> "_FakeActions":
+        return self
+
 
 class _FakeBatch:
     def __init__(self, *, ability: bool) -> None:
@@ -74,14 +77,12 @@ class _FakeTensorizer:
         self.ended += 1
 
     def tensorize(self, _observation: ObservationV1, *, validate: bool) -> _FakeBatch:
-        assert validate is False
         batch = _FakeBatch(ability=True)
         self.batches.append(batch)
         return batch
 
     def record_action(self, actions: object, batch: object, *, row: int, validate: bool) -> None:
         assert row == 0
-        assert validate is False
         self.recorded.append((actions, batch))
 
 
@@ -95,11 +96,13 @@ class _FakeModel:
         assert device.type == "cpu"
         return "state-0"
 
-    def act(self, batch: _FakeBatch, state: object, *, episode_start: torch.Tensor, validate: bool) -> object:
+    def act(self, batch: _FakeBatch, state: object, *, episode_start: torch.Tensor, validate: bool,
+            include_gate_diag: bool = False) -> object:
         # Offline inference must expose the same legal Ability candidate as IL.
         assert bool(batch.candidates.mask[0, 0])
         self.calls.append((state, bool(episode_start[0]), validate))
-        return SimpleNamespace(actions=self.actions, next_state=f"state-{len(self.calls)}", value=torch.tensor([0.25]))
+        return SimpleNamespace(actions=self.actions, next_state=f"state-{len(self.calls)}", value=torch.tensor([0.25]),
+                               win_value=torch.tensor([0.5]), gate_diag=None)
 
 
 def test_offline_session_keeps_lstm_actions_and_ability_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,6 +120,7 @@ def test_offline_session_keeps_lstm_actions_and_ability_candidates(monkeypatch: 
         model,  # type: ignore[arg-type]
         tensorizer,  # type: ignore[arg-type]
         device="cpu",
+        validate_tensors=True,
     )
     session.start_episode(_observation(), initial_elixir={0: 6.0, 1: 6.0})
 
@@ -126,7 +130,9 @@ def test_offline_session_keeps_lstm_actions_and_ability_candidates(monkeypatch: 
 
     assert first.decoded is decoded
     assert second.decoded is decoded
-    assert model.calls == [("state-0", True, False), ("state-1", False, False)]
+    assert first.win_value == 0.5
+    assert second.win_value == 0.5
+    assert model.calls == [("state-0", True, True), ("state-1", False, True)]
     assert len(tensorizer.recorded) == 2
     assert all(
         recorded_batch is expected_batch
@@ -157,6 +163,9 @@ def test_forced_play_only_overrides_gate_when_a_deploy_is_legal(monkeypatch, can
     class Actions:
         def validate(self, _config, *, candidate_count):
             assert candidate_count == 2
+
+        def to(self, _device):
+            return self
 
     class Tensorizer(_FakeTensorizer):
         def tensorize(self, _observation, *, validate):

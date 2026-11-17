@@ -49,6 +49,7 @@ class PolicyDecisionV4:
     decoded: DecodedActionSequenceV4
     inference_ms: float
     gate_diag: dict | None = None
+    win_value: float | None = None
 
 
 def _copy_tensor_record_(target: object, source: object) -> None:
@@ -346,6 +347,11 @@ class PolicySessionV4:
         # 步在与 Waydroid 渲染共用 GPU 时每次都会排在渲染帧后（实测生产
         # 700-1600ms/次），单次 H2D 拷贝替代全部同步。
         actions_cpu = output.actions.to("cpu")
+        # win_head 输出随每次 forward 产出（含图内）——紧跟 actions 的 D2H
+        # 拷贝同流下 CPU，代价 = 一次拷贝排队，不新增同步往返。
+        win_tensor = getattr(output, "win_value", None)
+        win_value = (float(win_tensor.detach().float().cpu().reshape(-1)[0].item())
+                     if win_tensor is not None else None)
 
         base_latency_ticks = 1
         decoded = decode_action_sequence_v4(
@@ -370,7 +376,7 @@ class PolicySessionV4:
         self.state = output.next_state
         self._first_decision = False
         return PolicyDecisionV4(decoded=decoded, inference_ms=inference_ms,
-                                gate_diag=gate_diag)
+                                gate_diag=gate_diag, win_value=win_value)
 
 
 def build_policy_session_v4(
