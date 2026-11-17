@@ -728,11 +728,28 @@ class _StochasticCudaGraphV4:
         torch.cuda.current_stream(self.device).wait_stream(warmup_stream)
         torch.cuda.synchronize(self.device)
         self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, pool=self.graph_pool, capture_error_mode="thread_local"):
-            with torch.autocast(
-                device_type=self.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None
-            ):
-                self.output = self._sample(model, self.batch, self.state, self.episode_start)
+        try:
+            with torch.cuda.graph(self.graph, pool=self.graph_pool, capture_error_mode="thread_local"):
+                with torch.autocast(
+                    device_type=self.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None
+                ):
+                    self.output = self._sample(model, self.batch, self.state, self.episode_start)
+        except Exception as capture_error:
+            # 捕获失败的真错被 CUDA 包装吞掉——同一静态输入上 eager 重放
+            # 一次：若 eager 也错=真算子 bug；若通过=捕获环境约束。
+            self.graph = None
+            try:
+                with torch.autocast(
+                    device_type=self.device.type, dtype=self.autocast_dtype, enabled=self.autocast_dtype is not None
+                ):
+                    eager_out = self._sample(model, self.batch, self.state, self.episode_start)
+                torch.cuda.synchronize(self.device)
+                eager_note = f"eager replay OK (actions={type(eager_out.actions).__name__})"
+            except Exception as eager_error:
+                eager_note = f"eager replay FAILED: {eager_error!r}"
+            raise RuntimeError(
+                f"PPO rollout graph capture failed: {capture_error!r} | {eager_note}"
+            ) from capture_error
         if self.output is None:
             raise RuntimeError("PPO CUDA Graph capture produced no output")
         self.graph.replay()
@@ -864,6 +881,7 @@ def _engine_worker(
     first_hog_deferral_penalty: float = 0.0,
     first_hog_deferral_penalty_episode_cap: float = 0.0,
     fireball_king_activation_penalty: float = 0.0,
+    enemy_present_overflow_penalty: float = 0.0,
 ) -> None:
     """Own one native endpoint and all stateful tensorizers on one CPU."""
 
@@ -2351,6 +2369,7 @@ def collect_async_cluster_wave_v4(
                     "mutual_elixir_overflow_grace": (mutual_elixir_overflow_grace),
                     "unilateral_elixir_overflow_penalty": (unilateral_elixir_overflow_penalty),
                     "elixir_overflow_step_penalty_cap": (elixir_overflow_step_penalty_cap),
+                    "enemy_present_overflow_penalty": (enemy_present_overflow_penalty),
                     "policy_state_id": policy_state_id,
                     "validate_tensors": validate_tensors,
                     "max_decision_steps": max_decision_steps,

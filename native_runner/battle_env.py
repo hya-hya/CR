@@ -404,6 +404,9 @@ class BattleEnvV1:
             event_window_ticks=event_window_ticks,
             shaping_beta=shaping_beta,
             shaping_tau_ticks=shaping_tau_ticks,
+            margin=margin,
+            pending_busy_mask=pending_busy_mask,
+            hold_slack_ticks=hold_slack_ticks,
             include_native_digest=include_native_digest,
         )
         self.native = native or NativeClashEnv()
@@ -2093,11 +2096,15 @@ class BattleEnvV1:
                 if not any(any(row) for row in entry["row_major"]):
                     legal = False
                     reasons[str(slot)] = "no_legal_placement"
-                entry["hold_slack_affordable"] = bool(
-                    card.get("cost") is not None
-                    and int(card["cost"]) * 10_000 <= slack_elixir_raw
-                )
-                masks[str(slot)] = entry
+                # 缓存返回的是 frozen_mapping——hold_slack 元数据按拍变，
+                # 不能进缓存键；解包成新 dict 再写。
+                masks[str(slot)] = {
+                    **dict(entry),
+                    "hold_slack_affordable": bool(
+                        card.get("cost") is not None
+                        and int(card["cost"]) * 10_000 <= slack_elixir_raw
+                    ),
+                }
             slots.append(legal)
         ability_candidates, ability_reasons = self._ability_action_candidates(owner, source, rich_context=rich_context)
         pending_ability_sources = {item.action.source_entity for item in pending_abilities}

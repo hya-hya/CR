@@ -87,6 +87,11 @@ def _run_worker(connection: RemoteWorkerConnection, request: Mapping[str, object
             if request.get("fireball_king_activation_penalty", 0.0)
             else {}
         ),
+        **(
+            {"enemy_present_overflow_penalty": float(request["enemy_present_overflow_penalty"])}
+            if request.get("enemy_present_overflow_penalty", 0.0)
+            else {}
+        ),
     )
 
 

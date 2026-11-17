@@ -86,8 +86,11 @@ def _distribution(
         alt = logits / float(mix_temperature)
         if mask is not None:
             alt = masked_logits(alt, _safe_categorical_mask(mask), validate=validate)
-        probs = (1.0 - float(mix)) * Categorical(logits=scaled).probs \
-            + float(mix) * Categorical(logits=alt).probs
+        # 两个分量 Categorical 也必须透传 validate_args——缺省走 torch
+        # 全局校验（_is_all_true → 设备同步），在 CUDA Graph capture
+        # 域内非法；外层本来就是这么写的。
+        probs = (1.0 - float(mix)) * Categorical(logits=scaled, validate_args=validate).probs \
+            + float(mix) * Categorical(logits=alt, validate_args=validate).probs
         return Categorical(probs=probs, validate_args=validate)
     return Categorical(logits=scaled, validate_args=validate)
 

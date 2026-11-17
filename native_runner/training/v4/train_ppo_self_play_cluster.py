@@ -1649,7 +1649,7 @@ def main() -> int:
     ) -> tuple[tuple[ClusterMatchAssignmentV4, ...], dict[str, UniversalCardPolicyV4], str]:
         if rank == 0:
             assert matchmaker is not None and league is not None and league_rng is not None
-            schedule = _balanced_assignments(
+            schedule = list(_balanced_assignments(
                 matchmaker,
                 league,
                 league_rng,
@@ -1661,7 +1661,7 @@ def main() -> int:
                 deck_average_elixir_by_id=deck_average_elixir_by_id,
                 learner_deck=learner_deck,
                 learner_opponent_sampler=learner_opponent_sampler,
-            )
+            ))
             # daybreak eval-frac 等价：冻结模型评估赛占用 collection 槽位。
             eval_seed = int(uuid.uuid4().hex[:8], 16)
             for rank_index in range(len(schedule)):
@@ -1670,6 +1670,7 @@ def main() -> int:
                 for slot, eval_row in enumerate(eval_assignments(eval_slots, eval_seed)):
                     local_row[slot] = eval_row
                 schedule[rank_index] = tuple(local_row)
+            schedule = tuple(schedule)
         else:
             schedule = None
         schedule = _broadcast_object(schedule)
