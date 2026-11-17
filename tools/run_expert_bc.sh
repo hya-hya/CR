@@ -32,6 +32,11 @@ exec env SLURM_JOB_ID=local-1 ./.venv/bin/torchrun --standalone \
   --learner-opponent-hard-percent 20 \
   --expert-bc-manifest artifacts/expert-bc-dataset/hog-expert-manifest.json \
   --expert-bc-coefficient 0.2 \
+  --learner-action-temperature 0.1 \
+  --learner-mix 0.1 \
+  --frozen-action-temperature 0.1 \
+  --upgo 0.5 \
+  --critic-only-updates 3 \
   --output-dir artifacts/ppo/expert-bc-run \
   --engine-ready artifacts/ppo/topology.json \
   --updates "$UPDATES" \

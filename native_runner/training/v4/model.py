@@ -60,12 +60,34 @@ def _safe_categorical_mask(mask: Tensor) -> Tensor:
     return torch.cat((mask[..., :1] | empty, mask[..., 1:]), dim=-1)
 
 
-def _distribution(logits: Tensor, *, mask: Tensor | None, temperature: float, validate: bool) -> Categorical:
+def _distribution(
+    logits: Tensor,
+    *,
+    mask: Tensor | None,
+    temperature: float,
+    validate: bool,
+    mix: float = 0.0,
+    mix_temperature: float = 1.0,
+) -> Categorical:
     if not math.isfinite(temperature) or temperature <= 0.0:
         raise ValueError("categorical temperature must be finite and positive")
     scaled = logits / float(temperature)
     if mask is not None:
         scaled = masked_logits(scaled, _safe_categorical_mask(mask), validate=validate)
+    if mix and mix > 0.0:
+        # daybreak learner_mix：行为/打分策略 = (1-mix)·π(T) + mix·π(mix_temperature)
+        # 的概率插值。Cat(probs=插值) 让 sample/log_prob/entropy 全天然等于
+        # 精确混合分布——行为 logprob 与 PPO 新策略 logprob 同构免特判。
+        if not math.isfinite(mix) or not 0.0 < mix < 1.0:
+            raise ValueError("categorical mix must be in (0,1)")
+        if not math.isfinite(mix_temperature) or mix_temperature <= 0.0:
+            raise ValueError("categorical mix_temperature must be finite and positive")
+        alt = logits / float(mix_temperature)
+        if mask is not None:
+            alt = masked_logits(alt, _safe_categorical_mask(mask), validate=validate)
+        probs = (1.0 - float(mix)) * Categorical(logits=scaled).probs \
+            + float(mix) * Categorical(logits=alt).probs
+        return Categorical(probs=probs, validate_args=validate)
     return Categorical(logits=scaled, validate_args=validate)
 
 
@@ -211,6 +233,7 @@ class UniversalCardPolicyV4(nn.Module):
         self._ppo_gate_temperature = 1.0
         self._ppo_action_temperature = 1.0
         self._ppo_continue_temperature = 1.0
+        self._ppo_action_mix = 0.0
         self._inference_delay_offset_max_ms: int | None = None
         self.register_buffer(
             "_inference_delay_offset_mask", torch.ones(len(config.delay_offset_ms), dtype=torch.bool), persistent=False
@@ -259,6 +282,10 @@ class UniversalCardPolicyV4(nn.Module):
         return self._ppo_continue_temperature
 
     @property
+    def ppo_action_mix(self) -> float:
+        return self._ppo_action_mix
+
+    @property
     def ppo_rollout_sampling(self) -> bool:
         return self._ppo_rollout_sampling
 
@@ -276,6 +303,14 @@ class UniversalCardPolicyV4(nn.Module):
         if not math.isfinite(temperature) or temperature <= 0.0:
             raise ValueError("PPO continue temperature must be finite and positive")
         self._ppo_continue_temperature = float(temperature)
+
+    def set_ppo_action_mix(self, mix: float) -> None:
+        # daybreak learner_mix：0=关（纯 action_temperature 采样/打分）；
+        # >0 时 action 头行为/打分策略 = (1-mix)·π(action_temperature)
+        # + mix·π(1.0)。
+        if not math.isfinite(mix) or not 0.0 <= mix < 1.0:
+            raise ValueError("PPO action mix must be finite and in [0,1)")
+        self._ppo_action_mix = float(mix)
 
     def set_inference_delay_offset_max_ms(self, maximum_ms: int | None) -> None:
         if maximum_ms is not None and maximum_ms not in self.config.delay_offset_ms:
@@ -539,6 +574,7 @@ class UniversalCardPolicyV4(nn.Module):
         validate: bool,
         preselected_gate: Tensor | None = None,
         include_gate_diag: bool = False,
+        action_mix: float = 0.0,
     ) -> PolicyOutputV4:
         config = self.config
         candidates = batch.candidates
@@ -623,6 +659,7 @@ class UniversalCardPolicyV4(nn.Module):
                 mask=legal_candidates,
                 temperature=action_temperature,
                 validate=validate,
+                mix=action_mix,
             )
             selected_candidate = (
                 resolved[:, step].clamp_min(0)
@@ -638,7 +675,9 @@ class UniversalCardPolicyV4(nn.Module):
             )
             placement = shadow.selected_placement(selected_candidate)
             location_distribution = _distribution(
-                location_logits.flatten(1), mask=placement.flatten(1), temperature=action_temperature, validate=validate
+                location_logits.flatten(1), mask=placement.flatten(1),
+                temperature=action_temperature, validate=validate,
+                mix=action_mix,
             )
             grid = active & (selected_mode == TARGET_GRID)
             selected_target = (
@@ -664,6 +703,7 @@ class UniversalCardPolicyV4(nn.Module):
                 mask=delay_offset_mask,
                 temperature=action_temperature,
                 validate=validate,
+                mix=action_mix,
             )
             selected_delay = (
                 forced_actions.delay_offset_bin[:, step].clamp_min(0)
@@ -795,6 +835,7 @@ class UniversalCardPolicyV4(nn.Module):
                 else None
             ),
             include_gate_diag=include_gate_diag,
+            action_mix=self.ppo_action_mix if sample else 0.0,
         )
 
     def act(
@@ -839,6 +880,7 @@ class UniversalCardPolicyV4(nn.Module):
                     self.ppo_continue_temperature if continue_temperature is None else continue_temperature
                 ),
                 validate=validate,
+                action_mix=self.ppo_action_mix,
             )
         return self._select_action(batch, context, sample=self.ppo_rollout_sampling, validate=validate)
 
@@ -866,6 +908,7 @@ class UniversalCardPolicyV4(nn.Module):
         gate_temperature: float | None = None,
         action_temperature: float | None = None,
         continue_temperature: float | None = None,
+        action_mix: float | None = None,
         validate: bool = True,
     ) -> PolicyOutputV4:
         context = self.forward(batch, state, episode_start=episode_start, validate=validate)
@@ -880,6 +923,7 @@ class UniversalCardPolicyV4(nn.Module):
                 self.ppo_continue_temperature if continue_temperature is None else continue_temperature
             ),
             validate=validate,
+            action_mix=(self.ppo_action_mix if action_mix is None else action_mix),
         )
 
     def _evaluate_sparse_forced_actions(
@@ -894,6 +938,7 @@ class UniversalCardPolicyV4(nn.Module):
         validate: bool,
         conditioned_gate_mask: Tensor | None = None,
         return_log_prob_components: bool = False,
+        action_mix: float = 0.0,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         """Evaluate WAIT rows with the gate alone and decode only ACT rows.
 
@@ -969,6 +1014,7 @@ class UniversalCardPolicyV4(nn.Module):
             action_temperature=action_temperature,
             continue_temperature=continue_temperature,
             validate=validate,
+            action_mix=action_mix,
         )
         active_log_prob = active_output.log_prob
         active_entropy = active_output.entropy
@@ -1009,6 +1055,7 @@ class UniversalCardPolicyV4(nn.Module):
         gate_temperature: float | None = None,
         action_temperature: float | None = None,
         continue_temperature: float | None = None,
+        action_mix: float | None = None,
         validate: bool = True,
     ) -> PolicyOutputV4:
         """Evaluate actions after a caller has batch-encoded observations."""
@@ -1025,6 +1072,7 @@ class UniversalCardPolicyV4(nn.Module):
                 self.ppo_continue_temperature if continue_temperature is None else continue_temperature
             ),
             validate=validate,
+            action_mix=(self.ppo_action_mix if action_mix is None else action_mix),
         )
 
     def evaluate_encoded_action_sequence(
@@ -1041,6 +1089,7 @@ class UniversalCardPolicyV4(nn.Module):
         continue_temperature: float | None = None,
         conditioned_gate_mask: Tensor | None = None,
         return_log_prob_components: bool = False,
+        action_mix: float | None = None,
         validate: bool = True,
     ) -> (
         tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4]
@@ -1103,6 +1152,7 @@ class UniversalCardPolicyV4(nn.Module):
             conditioned_gate_mask=(None if conditioned_gate_mask is None else conditioned_gate_mask.flatten()),
             return_log_prob_components=return_log_prob_components,
             validate=validate,
+            action_mix=(self.ppo_action_mix if action_mix is None else action_mix),
         )
         evaluated_log_prob, evaluated_entropy = evaluated[:2]
         shape = (time_steps, batch_size)

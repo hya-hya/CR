@@ -792,6 +792,7 @@ def _persistent_rollout_graph_v4(
         float(model.ppo_gate_temperature),
         float(model.ppo_action_temperature),
         float(model.ppo_continue_temperature),
+        float(model.ppo_action_mix),
     )
     graph = cache.get(key)
     if graph is None:
@@ -1950,6 +1951,28 @@ def collect_async_cluster_wave_v4(
             transition = sync_last_transition[row]
             if transition >= 0:
                 next_value[transition, row] = sync_boundary_next_value[row]
+        # UPGO 用：terminal report.result_by_owner 反推各 lane 胜负。
+        # local_actor = match*2 + owner → env_id=match、座位=owner。
+        episode_win = None
+        if reports:
+            _by_env = {}
+            for _r in reports:
+                if not isinstance(_r, dict):
+                    continue
+                _res = _r.get("result")
+                if _r.get("engine_index") is None or _r.get("env_id") is None \
+                        or not _res:
+                    continue
+                _by_env[(int(_r["engine_index"]), int(_r["env_id"]))] = \
+                    tuple(float(v) for v in _res)
+            if _by_env:
+                episode_win = torch.zeros(len(current_actors), dtype=torch.bool)
+                for _row, _actor in enumerate(current_actors):
+                    _res = _by_env.get(
+                        (_actor.engine_index, _actor.local_actor // 2))
+                    if _res is not None and \
+                            _res[_actor.local_actor % 2] > 0:
+                        episode_win[_row] = True
         rollout = StoredRolloutV4(
             observations=tuple(final_observations),
             actions=tuple(final_actions),
@@ -1966,6 +1989,8 @@ def collect_async_cluster_wave_v4(
             gate_temperature=current_model.ppo_gate_temperature,
             action_temperature=current_model.ppo_action_temperature,
             continue_temperature=current_model.ppo_continue_temperature,
+            action_mix=current_model.ppo_action_mix,
+            episode_win=episode_win,
             policy_state_id=policy_state_id,
         )
         active_lanes = valid_mask.any(dim=0).nonzero(as_tuple=False).flatten()

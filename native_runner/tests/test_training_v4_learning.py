@@ -1200,6 +1200,7 @@ def test_deterministic_cuda_graph_matches_eager_across_variable_sets() -> None:
             initial_state,
             episode_start=first_start,
             validate=False,
+            include_gate_diag=True,
         )
         expected_first = _clone_tensor_tree(eager_first)
         graphed_first = runner.run(
@@ -1258,6 +1259,7 @@ def test_deterministic_cuda_graph_matches_eager_across_variable_sets() -> None:
             eager_first.next_state,
             episode_start=second_start,
             validate=False,
+            include_gate_diag=True,
         )
         expected_second = _clone_tensor_tree(eager_second)
         graphed_second = runner.run(

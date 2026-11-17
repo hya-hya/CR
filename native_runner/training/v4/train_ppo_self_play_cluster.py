@@ -75,10 +75,13 @@ def _set_temperatures(
     *,
     gate_temperature: float = DEFAULT_GATE_TEMPERATURE_START,
     continue_temperature: float = DEFAULT_CONTINUE_TEMPERATURE,
+    action_temperature: float = DEFAULT_ACTION_TEMPERATURE,
+    action_mix: float = 0.0,
 ) -> None:
     model.set_ppo_gate_temperature(gate_temperature)
-    model.set_ppo_action_temperature(DEFAULT_ACTION_TEMPERATURE)
+    model.set_ppo_action_temperature(action_temperature)
     model.set_ppo_continue_temperature(continue_temperature)
+    model.set_ppo_action_mix(action_mix)
 
 
 def _rollout_behavior_counts(rollout: StoredRolloutV4, model: UniversalCardPolicyV4) -> torch.Tensor:
@@ -178,12 +181,18 @@ def _rollout_behavior_metrics(counts: torch.Tensor, *, delay_offset_ms: Sequence
 
 
 def _load_frozen_model(
-    path: str | Path, *, device: torch.device, gate_temperature: float = DEFAULT_GATE_TEMPERATURE_START
+    path: str | Path,
+    *,
+    device: torch.device,
+    gate_temperature: float = DEFAULT_GATE_TEMPERATURE_START,
+    action_temperature: float = DEFAULT_ACTION_TEMPERATURE,
+    rollout_sampling: bool = False,
 ) -> tuple[UniversalCardPolicyV4, dict[str, Any]]:
     model = build_production_model_v4(device=device)
     payload = load_actor_critic_checkpoint(path, model, map_location=device)
-    _set_temperatures(model, gate_temperature=gate_temperature)
-    model.set_ppo_rollout_sampling(False)
+    _set_temperatures(model, gate_temperature=gate_temperature,
+                      action_temperature=action_temperature)
+    model.set_ppo_rollout_sampling(rollout_sampling)
     model.eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
@@ -824,6 +833,8 @@ def _load_history_models(
     *,
     device: torch.device,
     gate_temperature: float,
+    action_temperature: float = DEFAULT_ACTION_TEMPERATURE,
+    rollout_sampling: bool = False,
 ) -> dict[str, UniversalCardPolicyV4]:
     required = {
         assignment.opponent.checkpoint_id: assignment.opponent
@@ -833,7 +844,11 @@ def _load_history_models(
     for checkpoint_id, entry in required.items():
         if checkpoint_id in cache:
             continue
-        model, payload = _load_frozen_model(entry.checkpoint_path, device=device, gate_temperature=gate_temperature)
+        model, payload = _load_frozen_model(
+            entry.checkpoint_path, device=device,
+            gate_temperature=gate_temperature,
+            action_temperature=action_temperature,
+            rollout_sampling=rollout_sampling)
         if str(payload["checkpoint_id"]) != checkpoint_id:
             raise ValueError("historical checkpoint file identity changed")
         cache[checkpoint_id] = model
@@ -984,6 +999,19 @@ def main() -> int:
     parser.add_argument("--gate-temperature-end", type=float, default=DEFAULT_GATE_TEMPERATURE_END)
     parser.add_argument("--gate-temperature-anneal-updates", type=int, default=DEFAULT_GATE_TEMPERATURE_ANNEAL_UPDATES)
     parser.add_argument("--continue-temperature", type=float, default=DEFAULT_CONTINUE_TEMPERATURE)
+    # daybreak 部署对齐三件套：
+    #  learner_temperature=0.1 + learner_mix=0.1（90% 锐化+10% 未锐化
+    #  混入保探索，PPO 精确记混合分布）；
+    #  frozen_temperature=0.1（冻结对手/门/基准以部署强度计分）；
+    #  critic-only 预热 N 个 update（只训 value_head）；
+    #  UPGO 0.5（胜局 lane 追加一步 TD 残差项）。
+    parser.add_argument("--learner-action-temperature", type=float, default=0.1)
+    parser.add_argument("--learner-mix", type=float, default=0.1)
+    parser.add_argument("--frozen-action-temperature", type=float, default=0.1)
+    parser.add_argument("--frozen-argmax", action="store_true",
+                        help="冻结对手回退纯 argmax（非 daybreak 锐化采样）")
+    parser.add_argument("--upgo", type=float, default=0.5)
+    parser.add_argument("--critic-only-updates", type=int, default=0)
     parser.add_argument("--seed", type=int, default=20260827)
     parser.add_argument("--validate", action="store_true")
     args = parser.parse_args()
@@ -999,6 +1027,14 @@ def main() -> int:
         raise ValueError("expert Hog gate supervision requires an expert BC manifest")
     if args.il_opening_force_after_seconds is not None and args.il_opening_force_after_seconds <= 0:
         raise ValueError("IL opening timeout must be positive")
+    if args.learner_action_temperature <= 0 or args.frozen_action_temperature <= 0:
+        raise ValueError("learner/frozen action temperatures must be positive")
+    if not 0.0 <= args.learner_mix < 1.0:
+        raise ValueError("learner_mix must be in [0,1)")
+    if args.upgo < 0.0:
+        raise ValueError("upgo must be nonnegative")
+    if args.critic_only_updates < 0:
+        raise ValueError("critic_only_updates must be nonnegative")
     opening_force_config = (
         {"enabled": False}
         if args.il_opening_force_after_seconds is None
@@ -1196,6 +1232,8 @@ def main() -> int:
                 anneal_updates=args.gate_temperature_anneal_updates,
             ),
             continue_temperature=args.continue_temperature,
+            action_temperature=args.learner_action_temperature,
+            action_mix=args.learner_mix,
         )
         initial_update_step = 0
     else:
@@ -1219,6 +1257,15 @@ def main() -> int:
             current_model.ppo_continue_temperature, args.continue_temperature, rel_tol=0.0, abs_tol=1e-12
         ):
             raise ValueError("resume checkpoint continue temperature changed")
+        # resume 也统一按 daybreak 部署温度接管（action 温度/mix 不比对
+        # checkpoint 存值——老 checkpoint 没有 mix 字段，直接按 CLI 设）。
+        _set_temperatures(
+            current_model,
+            gate_temperature=expected_gate_temperature,
+            continue_temperature=args.continue_temperature,
+            action_temperature=args.learner_action_temperature,
+            action_mix=args.learner_mix,
+        )
     source_checkpoint_id = str(current_payload["checkpoint_id"])
     behavior_state_id = source_checkpoint_id
     actor_model = current_model
@@ -1453,6 +1500,7 @@ def main() -> int:
                 "gate": current_model.ppo_gate_temperature,
                 "action": current_model.ppo_action_temperature,
                 "continue": current_model.ppo_continue_temperature,
+                "action_mix": current_model.ppo_action_mix,
             },
             "entropy_coefficient": 0.0,
             "inference_batch_wait_ms": 2.0,
@@ -1475,6 +1523,7 @@ def main() -> int:
         entropy_coefficient=0.0,
         max_grad_norm=args.max_grad_norm,
         target_kl=args.target_kl,
+        upgo=args.upgo,
     )
 
     def prepare_collection(
@@ -1506,7 +1555,10 @@ def main() -> int:
         rng_state = _rank_rng_state(device)
         try:
             historical = _load_history_models(
-                local, history_cache, device=actor_device, gate_temperature=args.gate_temperature_start
+                local, history_cache, device=actor_device,
+                gate_temperature=args.gate_temperature_start,
+                action_temperature=args.frozen_action_temperature,
+                rollout_sampling=not args.frozen_argmax,
             )
         finally:
             _set_rank_rng_state(rng_state, device=device)
@@ -1726,20 +1778,36 @@ def main() -> int:
             # valid lane and can release the collection wrapper before optimization.
             del collected
             gc.collect()
-            update_metrics = distributed_ppo_update_v4(
-                current_model,
-                optimizer,
-                learner_rollout,
-                epochs=args.ppo_epochs,
-                lane_minibatch_size=args.lane_minibatch_size,
-                lane_microbatch_size=args.lane_microbatch_size,
-                sequence_chunk_steps=args.sequence_chunk_steps,
-                config=ppo_config,
-                expected_policy_state_id=collected_policy_state_id,
-                validate=args.validate,
-            )
+            # daybreak critic-only 预热：前 N 个 update 只训 value_head
+            # （冻住策略参数——AdamW 对无梯度参数跳过 step）。
+            critic_only = update_step <= args.critic_only_updates
+            _frozen_params = []
+            if critic_only:
+                for _name, _p in current_model.named_parameters():
+                    if not _name.startswith(("value_head", "value_context_norm")):
+                        _p.requires_grad_(False)
+                        _frozen_params.append(_p)
+            try:
+                update_metrics = distributed_ppo_update_v4(
+                    current_model,
+                    optimizer,
+                    learner_rollout,
+                    epochs=args.ppo_epochs,
+                    lane_minibatch_size=args.lane_minibatch_size,
+                    lane_microbatch_size=args.lane_microbatch_size,
+                    sequence_chunk_steps=args.sequence_chunk_steps,
+                    config=ppo_config,
+                    expected_policy_state_id=collected_policy_state_id,
+                    validate=args.validate,
+                )
+            finally:
+                for _p in _frozen_params:
+                    _p.requires_grad_(True)
+            if critic_only:
+                for _row in update_metrics:
+                    _row["critic_only"] = 1.0
             bc_metrics = {}
-            if expert_bc_sampler is not None:
+            if expert_bc_sampler is not None and not critic_only:
                 bc_metrics = distributed_expert_bc_update_v4(
                     current_model,
                     optimizer,

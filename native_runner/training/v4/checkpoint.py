@@ -72,6 +72,7 @@ def save_actor_critic_checkpoint(
         "ppo_gate_temperature": model.ppo_gate_temperature,
         "ppo_action_temperature": model.ppo_action_temperature,
         "ppo_continue_temperature": model.ppo_continue_temperature,
+        "ppo_action_mix": model.ppo_action_mix,
         "torch_rng_state": torch.get_rng_state(),
         "cuda_rng_state_all": (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
         "extra": dict(extra or {}),
@@ -106,6 +107,7 @@ def load_actor_critic_checkpoint(
     model.set_ppo_gate_temperature(float(payload["ppo_gate_temperature"]))
     model.set_ppo_action_temperature(float(payload["ppo_action_temperature"]))
     model.set_ppo_continue_temperature(float(payload.get("ppo_continue_temperature", 1.0)))
+    model.set_ppo_action_mix(float(payload.get("ppo_action_mix", 0.0)))
 
     for name, value in (("optimizer", optimizer), ("scheduler", scheduler), ("grad_scaler", grad_scaler)):
         state = payload.get(f"{name}_state_dict")

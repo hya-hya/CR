@@ -41,6 +41,9 @@ class StoredRolloutV4:
     continue_temperature: float
     policy_state_id: str
     forced_gate_mask: Tensor | None = None
+    action_mix: float = 0.0
+    # [B] 各 lane 终局胜负（UPGO 掩码）；None=未填充
+    episode_win: Tensor | None = None
 
     @property
     def time_steps(self) -> int:
@@ -67,6 +70,9 @@ class StoredRolloutV4:
             _time_batch(value, shape, label)
             if value.dtype != torch.bool:
                 raise ValueError(f"{label} must be boolean")
+        if self.episode_win is not None:
+            if self.episode_win.dtype != torch.bool or tuple(self.episode_win.shape) != (batch_size,):
+                raise ValueError("episode_win must be boolean [B]")
         if self.forced_gate_mask is not None:
             _time_batch(self.forced_gate_mask, shape, "forced_gate_mask")
             if self.forced_gate_mask.dtype != torch.bool:
@@ -115,16 +121,20 @@ class StoredRolloutV4:
             observations=tuple(item.index_select(indices.to(item.match_scalars.device)) for item in self.observations),
             actions=tuple(item.index_select(indices.to(item.gate.device)) for item in self.actions),
             initial_state=self.initial_state.index_select(indices.to(self.initial_state.hidden.device)),
+            episode_win=(None if self.episode_win is None
+                         else self.episode_win.index_select(0, indices.to(self.episode_win.device))),
             **{
                 name: select_time(value)
                 for name, value in ((item.name, getattr(self, item.name)) for item in fields(self))
-                if isinstance(value, Tensor)
+                if isinstance(value, Tensor) and name != "episode_win"
             },
         )
 
-    def advantages_and_returns(self, *, gamma: float, gae_lambda: float) -> tuple[Tensor, Tensor]:
+    def advantages_and_returns(
+        self, *, gamma: float, gae_lambda: float, upgo: float = 0.0
+    ) -> tuple[Tensor, Tensor]:
         self.validate()
-        return generalized_advantage_estimate(
+        advantage, returns = generalized_advantage_estimate(
             self.rewards,
             self.behavior_value,
             self.next_value,
@@ -133,6 +143,14 @@ class StoredRolloutV4:
             gamma=gamma,
             gae_lambda=gae_lambda,
         )
+        # daybreak UPGO（AlphaStar）：只对胜局 lane 追加一步 TD 残差项
+        # δ_t = r + γ·V' - V——胜出动作/推进被额外强化，败局 lane 不变。
+        if upgo and self.episode_win is not None:
+            win = self.episode_win.to(advantage.dtype).unsqueeze(0)
+            delta = self.rewards + float(gamma) * (~self.terminated).to(self.rewards.dtype) \
+                * self.next_value - self.behavior_value
+            advantage = advantage + float(upgo) * win * delta
+        return advantage, returns
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +163,7 @@ class PPOConfigV4:
     entropy_coefficient: float = 0.01
     max_grad_norm: float | None = 1.0
     target_kl: float | None = None
+    upgo: float = 0.0
 
     def __post_init__(self) -> None:
         bounded = ((self.gamma, "gamma"), (self.gae_lambda, "gae_lambda"))

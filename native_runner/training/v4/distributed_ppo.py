@@ -157,6 +157,7 @@ def _check_temperatures(model: UniversalCardPolicyV4, rollout: StoredRolloutV4) 
         (model.ppo_gate_temperature, rollout.gate_temperature, "gate"),
         (model.ppo_action_temperature, rollout.action_temperature, "action"),
         (model.ppo_continue_temperature, rollout.continue_temperature, "continue"),
+        (model.ppo_action_mix, rollout.action_mix, "action_mix"),
     ):
         if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
             raise ValueError(f"distributed PPO {label} temperature changed")
@@ -228,7 +229,9 @@ def distributed_ppo_update_v4(
     actual = config or PPOConfigV4()
     rank, world_size = _world()
     device = next(model.parameters()).device
-    advantages, returns = rollout.advantages_and_returns(gamma=actual.gamma, gae_lambda=actual.gae_lambda)
+    advantages, returns = rollout.advantages_and_returns(
+        gamma=actual.gamma, gae_lambda=actual.gae_lambda, upgo=actual.upgo
+    )
     rollout_statistics = _global_rollout_statistics(rollout, advantages, returns, device=device)
     advantages = _global_normalize_advantages(advantages, rollout.valid_mask, device=device)
 
@@ -373,6 +376,7 @@ def distributed_ppo_update_v4(
                                 action_temperature=rollout.action_temperature,
                                 continue_temperature=rollout.continue_temperature,
                                 conditioned_gate_mask=conditioned_gate_mask,
+                                action_mix=rollout.action_mix,
                                 validate=validate,
                             )
                             (evaluated_log_prob, evaluated_entropy, evaluated_value, final_state) = sequence_evaluation
