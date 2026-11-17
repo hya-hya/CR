@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass, replace
 import math
 import os
+import random
 import signal
 import sys
 import time
@@ -17,8 +18,10 @@ from typing import Any, Callable, Mapping, Sequence, cast
 import torch
 from torch import Tensor
 
+from ...arena import cell_to_world
 from ...battle_env import TICKS_PER_SECOND, _elixir_generated_raw
 from ...contracts import ActionKind, ActionV1
+from ...search_v4 import placement_search
 from ...match_factory import NATIVE_GAMEPLAY_END_TICK
 from .cluster_self_play import (
     ClusterCollectionV4,
@@ -50,6 +53,7 @@ from .tensors import (
     RelationEdgesV4,
     UniversalSemanticBatchV4,
     concatenate_tensor_records,
+    target_xy_from_cell,
     tensor_padding_value,
 )
 
@@ -933,8 +937,37 @@ def _engine_worker(
     max_relation_count = 0
     max_effect_count = 0
 
-    def step_match(index: int, decoded: Mapping[int, tuple[Any, ...]]) -> Any:
-        return runtimes[index].environment.step(decoded, record_trace=False, policy_features_only=True)
+    last_search_results: list[tuple] = []
+
+    def step_match(
+        index: int,
+        decoded: Mapping[int, tuple[Any, ...]],
+        search_work: tuple = (),
+        search_horizon: int = 160,
+        search_material: float = 0.3,
+    ) -> Any:
+        runtime = runtimes[index]
+        labels: list[tuple] = []
+        # daybreak actors: top-k клетки карты разыгрываются в форках с того
+        # же decision-point'а — у нас snapshot-ветки NativeClashEnv; сами
+        # действия это не меняет (PPO учит сэмплированную клетку).
+        if search_work:
+            native = getattr(runtime.environment, "native", None)
+            if native is not None:
+                for local_actor, step, hand_slot, cells, world_cells in search_work:
+                    outcomes = placement_search(
+                        native,
+                        owner=int(local_actor) % 2,
+                        hand_index=int(hand_slot),
+                        cells=world_cells,
+                        horizon=int(search_horizon),
+                        material=float(search_material),
+                    )
+                    scores = tuple(item.score for item in outcomes)
+                    # daybreak: метку отбрасываем, если веток <2 или есть None
+                    if len(cells) > 1 and None not in scores:
+                        labels.append((local_actor, step, hand_slot, cells, scores))
+        return runtime.environment.step(decoded, record_trace=False, policy_features_only=True), labels
 
     def frame_packet(
         rewards: tuple[tuple[int, float, bool, bool], ...], *, include_segment_boundary: bool = False
@@ -1028,6 +1061,7 @@ def _engine_worker(
         if shared_packed_batch is None:
             raise RuntimeError("remote PPO frame has no row-packed batch")
         packet["row_packed_batch"] = shared_packed_batch
+        packet["search_results"] = tuple(last_search_results)
         tensor_duration = time.perf_counter() - tensor_started
         tensorize_seconds += tensor_duration
         if spec.diagnostic_timing:
@@ -1041,11 +1075,26 @@ def _engine_worker(
         return packet
 
     def advance(
-        action_rows: Mapping[int, ActionSequenceV4] | None, forced_actor_rows: frozenset[int] = frozenset()
+        action_rows: Mapping[int, ActionSequenceV4] | None,
+        forced_actor_rows: frozenset[int] = frozenset(),
+        search_rows: tuple = (),
+        search_horizon: int = 160,
+        search_material: float = 0.3,
     ) -> tuple[tuple[int, float, bool, bool], ...]:
         nonlocal native_seconds, last_native_step_seconds, last_advance_seconds
-        nonlocal last_native_channel_timing
+        nonlocal last_native_channel_timing, last_search_results
+        last_search_results = []
         advance_started = time.perf_counter()
+        # {local_actor: ((step, model_cells), ...)} — запрошенные поиски.
+        search_by_actor: dict[int, tuple] = {}
+        for entry in search_rows:
+            if not isinstance(entry, tuple) or len(entry) != 3:
+                raise RuntimeError("async search payload changed type")
+            key = int(entry[0])
+            search_by_actor[key] = (*search_by_actor.get(key, ()), (int(entry[1]), tuple(entry[2])))
+        search_by_match: dict[int, list[tuple]] = {
+            index: [] for index, runtime in enumerate(runtimes) if runtime.active
+        }
         policy_active = {
             index: (
                 runtime.active
@@ -1130,6 +1179,26 @@ def _engine_worker(
                 )
                 decoded_by_match[match_index][owner] = identified
                 submitted_by_match[match_index][owner] = {item.action_id for item in identified}
+                # search: model-клетки → native grid → мировые координаты
+                # центров (тот же путь, что и у самого действия).
+                for search_step, search_cells in search_by_actor.get(local_actor, ()):
+                    if search_step >= len(identified) or identified[search_step].kind != ActionKind.PLAY_CARD:
+                        continue
+                    if identified[search_step].hand_slot is None:
+                        continue
+                    world_cells = []
+                    for cell in search_cells:
+                        x_t, y_t = target_xy_from_cell(
+                            torch.tensor([int(cell)], dtype=torch.long),
+                            width=tensorizer.config.board_width,
+                            height=tensorizer.config.board_height,
+                        )
+                        nx, ny = tensorizer.perspective._grid(
+                            (int(x_t[0].item()), int(y_t[0].item())))
+                        world_cells.append(cell_to_world((nx, ny)))
+                    search_by_match[match_index].append(
+                        (local_actor, search_step, int(identified[search_step].hand_slot),
+                         search_cells, tuple(world_cells)))
                 action_tick = int(runtime.observations[0].tick)
                 nonwait_submitted = any(item.kind != ActionKind.WAIT for item in identified)
                 first_nonwait = list(runtime.first_nonwait_action_tick)
@@ -1210,7 +1279,10 @@ def _engine_worker(
         engine.coordinator.begin_round(active_ids)
         native_started = time.perf_counter()
         futures = {
-            executor.submit(step_match, index, decoded_by_match[index]): index
+            executor.submit(
+                step_match, index, decoded_by_match[index], tuple(search_by_match[index]),
+                search_horizon, search_material
+            ): index
             for index, runtime in enumerate(runtimes)
             if runtime.active
         }
@@ -1243,7 +1315,8 @@ def _engine_worker(
         updates: list[tuple[int, float, bool, bool]] = []
         for match_index, result in results.items():
             runtime = runtimes[match_index]
-            next_observations, reward, terminated, truncated, _info = result
+            (next_observations, reward, terminated, truncated, _info), search_labels = result
+            last_search_results.extend(search_labels)
             before_observations = runtime.observations
             before_tick = int(before_observations[0].tick)
             after_tick = int(next_observations[0].tick)
@@ -1587,11 +1660,19 @@ def _engine_worker(
                 if not isinstance(raw_forced_actor_rows, tuple):
                     raise RuntimeError("forced ACT payload changed type")
                 forced_actor_rows = frozenset(int(value) for value in raw_forced_actor_rows)
+                raw_search_rows = command.get("search_rows", ())
+                if not isinstance(raw_search_rows, tuple):
+                    raise RuntimeError("search payload changed type")
+                search_rows = raw_search_rows
+                search_horizon = int(command.get("search_horizon", 160))
+                search_material = float(command.get("search_material", 0.3))
             else:
                 raise RuntimeError("async engine received an invalid command")
             last_action_decode_seconds = time.perf_counter() - action_decode_started
             action_decode_seconds += last_action_decode_seconds
-            pending_rewards = advance(actions, forced_actor_rows)
+            pending_rewards = advance(
+                actions, forced_actor_rows, search_rows=search_rows,
+                search_horizon=search_horizon, search_material=search_material)
             packet = frame_packet(pending_rewards)
     except BaseException as error:
         try:
@@ -1645,6 +1726,12 @@ def collect_async_cluster_wave_v4(
     first_hog_deferral_penalty: float = 0.0,
     first_hog_deferral_penalty_episode_cap: float = 0.0,
     fireball_king_activation_penalty: float = 0.0,
+    # daybreak search_*: доля решений с placement-search метками и
+    # параметры разыгрова веток на worker'ах (команда act_packed).
+    search_frac: float = 0.0,
+    search_k: int = 8,
+    search_horizon: int = 160,
+    search_material: float = 0.3,
 ) -> ClusterCollectionV4:
     """Collect recurrent PPO segments from remote resident engines."""
 
@@ -1673,6 +1760,9 @@ def collect_async_cluster_wave_v4(
         "anchor": anchor_model,
         **{f"history:{key}": value for key, value in history_models.items()},
     }
+    if not 0.0 <= search_frac <= 1.0 or search_k <= 0 or search_horizon <= 0 or search_material < 0.0:
+        raise ValueError("async search parameters are invalid")
+    current_model.set_ppo_search_topk(search_k if search_frac > 0.0 else 0)
     missing = set(actors_by_key).difference(models)
     if missing:
         raise ValueError(f"async collection lacks actor models: {sorted(missing)}")
@@ -1707,6 +1797,8 @@ def collect_async_cluster_wave_v4(
     sync_valid: list[Tensor] = []
     sync_forced_gate: list[Tensor] = []
     sync_episode_start: list[Tensor] = []
+    # placement-search метки по transition'ам (daybreak seat.search).
+    sync_search: list[list[dict]] = []
     deferred_packed_observations: list[_RowPackedTensorRecordV4] = []
     deferred_actions: list[ActionSequenceV4] = []
     deferred_log_probs: list[Tensor] = []
@@ -1730,6 +1822,9 @@ def collect_async_cluster_wave_v4(
                 _priv_pair[_r], _priv_pair[_s] = _s, _r
                 break
     actor_started: set[tuple[int, int]] = set()
+    # daybreak searching：search_frac 是整局门控——一局内所有我方出牌
+    # 都打 search 标签；terminated/truncated 时下一局重掷。
+    search_enabled: dict[tuple[int, int], bool] = {}
     segment_episode_start = {(actor.engine_index, actor.local_actor): True for actor in current_actors}
 
     if any(spec.worker_host is None or spec.worker_port is None for spec in normalized_specs):
@@ -1780,6 +1875,24 @@ def collect_async_cluster_wave_v4(
             sync_rewards[transition][row] += float(reward)
             sync_terminated[transition][row] |= bool(terminated)
             sync_truncated[transition][row] |= bool(truncated)
+            if terminated or truncated:
+                search_enabled.pop((engine_index, int(local_actor)), None)
+
+    def apply_search_updates(engine_index: int, updates: object) -> None:
+        if not isinstance(updates, tuple):
+            raise TypeError("async search update payload changed type")
+        for local_actor, step, slot, cells, scores in updates:
+            row = current_row_by_actor[(engine_index, int(local_actor))]
+            transition = sync_last_transition[row]
+            if transition < 0:
+                continue
+            while len(sync_search) <= transition:
+                sync_search.append([])
+            sync_search[transition].append({
+                "t": int(transition), "b": int(row), "step": int(step),
+                "slot": int(slot), "cells": tuple(int(c) for c in cells),
+                "scores": tuple(None if s is None else float(s) for s in scores),
+            })
 
     def store_current_iteration(
         entries: tuple[_ActorIdentityV4, ...],
@@ -2062,6 +2175,9 @@ def collect_async_cluster_wave_v4(
             episode_win=episode_win,
             episode_result=episode_result,
             policy_state_id=policy_state_id,
+            search_labels=(
+                tuple(entry for rows in sync_search for entry in rows) or None
+            ),
         )
         active_lanes = valid_mask.any(dim=0).nonzero(as_tuple=False).flatten()
         if not active_lanes.numel():
@@ -2162,12 +2278,14 @@ def collect_async_cluster_wave_v4(
         sync_valid.clear()
         sync_forced_gate.clear()
         sync_episode_start.clear()
+        sync_search.clear()
         deferred_packed_observations.clear()
         deferred_actions.clear()
         deferred_log_probs.clear()
         deferred_values.clear()
         deferred_win_values.clear()
         deferred_flat_indices.clear()
+        search_enabled.clear()
         for row in range(len(current_actors)):
             sync_last_transition[row] = -1
             sync_actor_steps[row] = 0
@@ -2297,6 +2415,7 @@ def collect_async_cluster_wave_v4(
 
                 frames: list[tuple[int, Mapping[str, object]]] = []
                 deferred_reward_updates: list[tuple[int, object]] = []
+                deferred_search_updates: list[tuple[int, object]] = []
                 for connection, packet in received:
                     engine_index = connection_to_engine[connection]
                     if not isinstance(packet, Mapping):
@@ -2307,6 +2426,7 @@ def collect_async_cluster_wave_v4(
                             f"async engine {engine_index} failed: {packet.get('error')}\n{packet.get('traceback')}"
                         )
                     deferred_reward_updates.append((engine_index, packet.get("rewards", ())))
+                    deferred_search_updates.append((engine_index, packet.get("search_results", ())))
                     if kind == "frame" and packet.get("segment_boundary") is True:
                         timing = packet.get("timing")
                         if not isinstance(timing, Mapping):
@@ -2331,7 +2451,11 @@ def collect_async_cluster_wave_v4(
                     frames.append((engine_index, packet))
 
                 if not frames:
-                    return {"frames": (), "deferred_reward_updates": deferred_reward_updates}
+                    return {
+                        "frames": (),
+                        "deferred_reward_updates": deferred_reward_updates,
+                        "deferred_search_updates": deferred_search_updates,
+                    }
 
                 frames.sort(key=lambda item: item[0])
                 assembly_started = time.perf_counter()
@@ -2431,6 +2555,7 @@ def collect_async_cluster_wave_v4(
                 return {
                     "frames": frames,
                     "deferred_reward_updates": deferred_reward_updates,
+                    "deferred_search_updates": deferred_search_updates,
                     "active_batch": active_batch,
                     "active_packed_batch": active_packed_batch,
                     "entries_by_model": entries_by_model,
@@ -2467,9 +2592,13 @@ def collect_async_cluster_wave_v4(
 
             frames = cast(list[tuple[int, Mapping[str, object]]], prepared["frames"])
             deferred_reward_updates = cast(list[tuple[int, object]], prepared["deferred_reward_updates"])
+            deferred_search_updates = cast(
+                list[tuple[int, object]], prepared.get("deferred_search_updates", []))
             if not frames:
                 for engine_index, updates in deferred_reward_updates:
                     apply_reward_updates(engine_index, updates)
+                for engine_index, updates in deferred_search_updates:
+                    apply_search_updates(engine_index, updates)
                 continue
 
             inference_batches += 1
@@ -2627,12 +2756,21 @@ def collect_async_cluster_wave_v4(
             command_actor_rows: dict[int, list[int]] = {engine_index: [] for engine_index, _packet in frames}
             command_action_rows: dict[int, list[Tensor]] = {engine_index: [] for engine_index, _packet in frames}
             command_forced_actor_rows: dict[int, list[int]] = {engine_index: [] for engine_index, _packet in frames}
+            command_search_rows: dict[int, list[tuple]] = {engine_index: [] for engine_index, _packet in frames}
             stored_actions_by_key: dict[str, ActionSequenceV4] = {}
             stored_forced_gate_by_key: dict[str, Tensor] = {}
             for key, entries in entries_by_model.items():
                 if not entries:
                     continue
                 stored_actions, packed_actions = _pack_action_batch_to_cpu(outputs[key].actions, len(entries))
+                # daybreak Decider(top=search_k): для current-акторов с
+                # вероятностью search_frac отправляем [sampled] + top-k
+                # клеток на worker — labels для search_loss.
+                search_topk_cpu = (
+                    outputs[key].search_topk.detach().cpu()
+                    if key == "current" and search_frac > 0.0 and outputs[key].search_topk is not None
+                    else None
+                )
                 stored_actions_by_key[key] = stored_actions
                 forced_rows = set(int(value) for value in forced_rows_by_key.get(key, torch.empty(0, dtype=torch.long)))
                 stored_forced_gate = torch.zeros(len(entries), dtype=torch.bool)
@@ -2644,6 +2782,23 @@ def collect_async_cluster_wave_v4(
                     command_action_rows[actor.engine_index].append(packed_actions[row])
                     if row in forced_rows:
                         command_forced_actor_rows[actor.engine_index].append(actor.local_actor)
+                    if search_topk_cpu is not None:
+                        search_key = (actor.engine_index, actor.local_actor)
+                        if search_key not in search_enabled:
+                            search_enabled[search_key] = random.random() < search_frac
+                    else:
+                        search_key = None
+                    if search_key is not None and search_enabled[search_key]:
+                        for step_i in range(int(stored_actions.micro_action_count[row])):
+                            sampled_cell = int(stored_actions.target_cell[row, step_i])
+                            if sampled_cell < 0:
+                                continue
+                            cells = list(dict.fromkeys(
+                                [sampled_cell]
+                                + [int(c) for c in search_topk_cpu[row, step_i].tolist() if int(c) >= 0]
+                            ))
+                            command_search_rows[actor.engine_index].append(
+                                (actor.local_actor, step_i, tuple(cells)))
             action_seconds += time.perf_counter() - action_started
             command_started = time.perf_counter()
             for engine_index, actor_rows in command_actor_rows.items():
@@ -2656,6 +2811,9 @@ def collect_async_cluster_wave_v4(
                         "actor_rows": tuple(actor_rows),
                         "packed_actions": torch.stack(packed_rows),
                         "forced_act_actor_rows": tuple(command_forced_actor_rows[engine_index]),
+                        "search_rows": tuple(command_search_rows[engine_index]),
+                        "search_horizon": int(search_horizon),
+                        "search_material": float(search_material),
                     }
                 )
                 connection = parents[engine_index]
@@ -2667,6 +2825,8 @@ def collect_async_cluster_wave_v4(
             # on-policy rows; the next graph replay may reuse those buffers.
             for engine_index, updates in deferred_reward_updates:
                 apply_reward_updates(engine_index, updates)
+            for engine_index, updates in deferred_search_updates:
+                apply_search_updates(engine_index, updates)
             current_entries = tuple(entries_by_model.get("current", ()))
             if current_entries:
                 current_output = outputs.get("current")

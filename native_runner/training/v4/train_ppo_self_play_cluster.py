@@ -996,6 +996,15 @@ def main() -> int:
     # daybreak PPO：logits_entropy 各头求和 × 0.002（防 entropy 崩塌，
     # loop.py 里 entropy<1.0 即报警的门也是冲它来的）。
     parser.add_argument("--entropy-coefficient", type=float, default=0.002)
+    # daybreak ppo.py search_*：search_frac>0 时 current-акторы 的那部分
+    # 决策在 worker 上跑 placement search 产生 метки для search_loss。
+    parser.add_argument("--search-frac", type=float, default=0.0)
+    parser.add_argument("--search-k", type=int, default=8)
+    parser.add_argument("--search-horizon", type=int, default=160)
+    parser.add_argument("--search-material", type=float, default=0.3)
+    parser.add_argument("--search-coef", type=float, default=0.5)
+    parser.add_argument("--search-tau", type=float, default=0.05)
+    parser.add_argument("--search-margin", type=float, default=0.02)
     parser.add_argument("--hog-deploy-reward", type=float, default=0.0)
     parser.add_argument("--fireball-king-activation-penalty", type=float, default=0.0)
     parser.add_argument("--hog-deploy-reward-episode-cap", type=float, default=0.1)
@@ -1576,6 +1585,9 @@ def main() -> int:
         upgo=args.upgo,
         win_value_coefficient=args.win_value_coefficient,
         kl_reference_coefficient=args.kl_reference_coefficient,
+        search_coef=args.search_coef,
+        search_tau=args.search_tau,
+        search_margin=args.search_margin,
     )
 
     def pending_eval_matches() -> list[Mapping[str, object]]:
@@ -1742,6 +1754,10 @@ def main() -> int:
                     validate_tensors=args.validate,
                     segment_decision_steps=args.rollout_segment_seconds * 4,
                     segment_callback=segment_callback,
+                    search_frac=args.search_frac,
+                    search_k=args.search_k,
+                    search_horizon=args.search_horizon,
+                    search_material=args.search_material,
                 )
             segment_actor_stream.synchronize()
             return result

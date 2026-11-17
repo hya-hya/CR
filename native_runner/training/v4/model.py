@@ -245,6 +245,9 @@ class UniversalCardPolicyV4(nn.Module):
         self._ppo_action_temperature = 1.0
         self._ppo_continue_temperature = 1.0
         self._ppo_action_mix = 0.0
+        # >0 → sample path also returns top-K location cells per GRID step
+        # (PolicyOutputV4.search_topk) — кандидаты для placement search.
+        self._ppo_search_topk = 0
         self._inference_delay_offset_max_ms: int | None = None
         self.register_buffer(
             "_inference_delay_offset_mask", torch.ones(len(config.delay_offset_ms), dtype=torch.bool), persistent=False
@@ -322,6 +325,15 @@ class UniversalCardPolicyV4(nn.Module):
         if not math.isfinite(mix) or not 0.0 <= mix < 1.0:
             raise ValueError("PPO action mix must be finite and in [0,1)")
         self._ppo_action_mix = float(mix)
+
+    @property
+    def ppo_search_topk(self) -> int:
+        return self._ppo_search_topk
+
+    def set_ppo_search_topk(self, topk: int) -> None:
+        if not isinstance(topk, int) or not 0 <= topk <= self.config.board_width * self.config.board_height:
+            raise ValueError("PPO search top-K must be an int inside [0, board cells]")
+        self._ppo_search_topk = int(topk)
 
     def set_inference_delay_offset_max_ms(self, maximum_ms: int | None) -> None:
         if maximum_ms is not None and maximum_ms not in self.config.delay_offset_ms:
@@ -697,6 +709,16 @@ class UniversalCardPolicyV4(nn.Module):
         delay_offset_entropy = torch.zeros_like(candidate_log_prob)
         continue_log_prob = torch.zeros(batch_size, dtype=dtype, device=device)
         continue_entropy = torch.zeros_like(continue_log_prob)
+        board_cells = config.board_width * config.board_height
+        target_log_probs = torch.zeros(
+            batch_size, config.max_micro_actions, board_cells, dtype=dtype, device=device
+        )
+        search_topk = (
+            torch.full((batch_size, config.max_micro_actions, self._ppo_search_topk), -1,
+                       dtype=torch.long, device=device)
+            if sample and self._ppo_search_topk > 0
+            else None
+        )
 
         decoder_base = self.decoder_initial(context.policy_context)
         decoder_context = self._decoder_context(decoder_base, context.encoded)
@@ -775,6 +797,14 @@ class UniversalCardPolicyV4(nn.Module):
             candidate_entropy[:, step] = candidate_distribution.entropy() * active
             target_log_prob[:, step] = selected_target_log_prob * grid
             target_entropy[:, step] = location_distribution.entropy() * grid
+            target_log_probs[:, step] = location_distribution.logits
+            if search_topk is not None:
+                k = min(self._ppo_search_topk, board_cells)
+                search_topk[:, step, :k] = torch.where(
+                    grid[:, None],
+                    location_distribution.logits.topk(k, dim=-1).indices,
+                    torch.full((batch_size, k), -1, dtype=torch.long, device=device),
+                )
             delay_offset_log_prob[:, step] = selected_delay_log_prob * active
             delay_offset_log_probs[:, step] = delay_distribution.logits
             delay_offset_legal_mask[:, step] = delay_offset_mask
@@ -839,6 +869,7 @@ class UniversalCardPolicyV4(nn.Module):
             delay_offset_entropy=delay_offset_entropy,
             continue_log_prob=continue_log_prob,
             continue_entropy=continue_entropy,
+            target_log_probs=target_log_probs,
         )
         total_log_prob = (
             gate_log_prob
@@ -863,6 +894,7 @@ class UniversalCardPolicyV4(nn.Module):
             win_value=context.win_value,
             action_components=components,
             gate_diag=gate_diag,
+            search_topk=search_topk,
         )
 
     def _select_action(
@@ -995,8 +1027,9 @@ class UniversalCardPolicyV4(nn.Module):
         validate: bool,
         conditioned_gate_mask: Tensor | None = None,
         return_log_prob_components: bool = False,
+        return_target_log_probs: bool = False,
         action_mix: float = 0.0,
-    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, ...]:
         """Evaluate WAIT rows with the gate alone and decode only ACT rows.
 
         The dense decoder masks every downstream action term to zero for WAIT,
@@ -1059,7 +1092,12 @@ class UniversalCardPolicyV4(nn.Module):
                         zero_dependency = zero_dependency + parameter.reshape(-1)[0].to(log_prob.dtype) * 0.0
             result = (log_prob + zero_dependency, entropy)
             if return_log_prob_components:
-                return (*result, log_prob_components)
+                result = (*result, log_prob_components)
+            if return_target_log_probs:
+                board_cells = self.config.board_width * self.config.board_height
+                result = (*result, torch.zeros(
+                    batch_size, self.config.max_micro_actions, board_cells,
+                    dtype=log_prob.dtype, device=device))
             return result
 
         active_output = self._decode(
@@ -1098,7 +1136,17 @@ class UniversalCardPolicyV4(nn.Module):
             entropy.index_copy(0, active_indices, active_entropy),
         )
         if return_log_prob_components:
-            return (*result, log_prob_components.index_copy(0, active_indices, active_components))
+            result = (*result, log_prob_components.index_copy(0, active_indices, active_components))
+        if return_target_log_probs:
+            board_cells = self.config.board_width * self.config.board_height
+            full_target_log_probs = torch.zeros(
+                batch_size, self.config.max_micro_actions, board_cells,
+                dtype=log_prob.dtype, device=device)
+            active_target_log_probs = active_output.action_components.target_log_probs
+            if active_target_log_probs is not None:
+                full_target_log_probs = full_target_log_probs.index_copy(
+                    0, active_indices, active_target_log_probs)
+            result = (*result, full_target_log_probs)
         return result
 
     def evaluate_encoded_actions(
@@ -1152,13 +1200,11 @@ class UniversalCardPolicyV4(nn.Module):
         continue_temperature: float | None = None,
         conditioned_gate_mask: Tensor | None = None,
         return_log_prob_components: bool = False,
+        return_target_log_probs: bool = False,
         action_mix: float | None = None,
         critic_priv: CardSetV4 | None = None,
         validate: bool = True,
-    ) -> (
-        tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4, Tensor]
-        | tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4, Tensor, Tensor]
-    ):
+    ) -> tuple:
         """Evaluate a one-episode sequence with the fused LSTM backend.
 
         Returns ``(log_prob, entropy, value, state, win_value)`` — plus the
@@ -1227,18 +1273,25 @@ class UniversalCardPolicyV4(nn.Module):
             continue_temperature=actual_continue_temperature,
             conditioned_gate_mask=(None if conditioned_gate_mask is None else conditioned_gate_mask.flatten()),
             return_log_prob_components=return_log_prob_components,
+            return_target_log_probs=return_target_log_probs,
             validate=validate,
             action_mix=(self.ppo_action_mix if action_mix is None else action_mix),
         )
         evaluated_log_prob, evaluated_entropy = evaluated[:2]
         shape = (time_steps, batch_size)
-        result = (
+        result = [
             evaluated_log_prob.reshape(shape),
             evaluated_entropy.reshape(shape),
             context.value.reshape(shape),
             RecurrentPolicyStateV4(hidden=final_hidden[0], cell=final_cell[0]),
             context.win_value.reshape(shape),
-        )
+        ]
+        cursor = 2
         if return_log_prob_components:
-            return (*result, evaluated[2].reshape(*shape, 5))
-        return result
+            result.append(evaluated[cursor].reshape(*shape, 5))
+            cursor += 1
+        if return_target_log_probs:
+            result.append(
+                evaluated[cursor].reshape(
+                    time_steps, batch_size, self.config.max_micro_actions, -1))
+        return tuple(result)

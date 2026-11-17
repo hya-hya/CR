@@ -43,6 +43,11 @@ class StoredRolloutV4:
     forced_gate_mask: Tensor | None = None
     action_mix: float = 0.0
     # [B] 各 lane 终局胜负（UPGO 掩码）；None=未填充
+    # Placement-search метки (daybreak actors' 'search'): записи
+    # {t, b, step, slot, cells[K], scores[K]} — cells[0]=сэмплированная
+    # клетка, дальше top-k кандидаты; собираются worker'ом во время
+    # сбора, потребляются search_loss'ом при update.
+    search_labels: tuple[dict[str, object], ...] | None = None
     episode_win: Tensor | None = None
     # [B] 各 lane 终局带符号结果 ∈[-1,1]（result_by_owner）——
     # daybreak 双通道优势的 outcome 通道；None=未填充。
@@ -147,8 +152,18 @@ class StoredRolloutV4:
         def select_time(value: Tensor) -> Tensor:
             return value.index_select(1, indices.to(value.device))
 
+        lane_pos = {int(old): pos for pos, old in enumerate(indices.tolist())}
+        remapped_labels = (
+            None if self.search_labels is None else tuple(
+                {**entry, "b": lane_pos[int(entry["b"])]}
+                for entry in self.search_labels
+                if int(entry["b"]) in lane_pos
+            )
+        )
+
         return replace(
             self,
+            search_labels=remapped_labels,
             observations=tuple(item.index_select(indices.to(item.match_scalars.device)) for item in self.observations),
             actions=tuple(item.index_select(indices.to(item.gate.device)) for item in self.actions),
             initial_state=self.initial_state.index_select(indices.to(self.initial_state.hidden.device)),
@@ -246,6 +261,11 @@ class PPOConfigV4:
     # daybreak KL 锚点系数：kl_coef·KL(learner‖reference)，
     # reference=冻结 IL/冠军策略，同温度同混合打分。
     kl_reference_coefficient: float = 0.0
+    # daybreak search_* (ppo.py): вес, температура softmax(scores/τ) и
+    # порог spread для search_loss по меткам placement search.
+    search_coef: float = 0.0
+    search_tau: float = 0.05
+    search_margin: float = 0.02
 
     def __post_init__(self) -> None:
         bounded = ((self.gamma, "gamma"), (self.gae_lambda, "gae_lambda"))

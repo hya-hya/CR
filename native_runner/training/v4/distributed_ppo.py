@@ -278,7 +278,7 @@ def distributed_ppo_update_v4(
                 continue
 
             optimizer.zero_grad(set_to_none=True)
-            sums = torch.zeros(10, device=device, dtype=torch.float64)
+            sums = torch.zeros(16, device=device, dtype=torch.float64)
             evaluated_frames = 0
             dense_frames = 0
             selection_seconds = 0.0
@@ -321,6 +321,20 @@ def distributed_ppo_update_v4(
                     ref_state = (
                         selected_initial_state.to(device) if reference_model is not None else None
                     )
+                    # daybreak labels_of: метки placement search текущего
+                    # микробатча — глобальный row lane'а → позиция в выборке.
+                    mb_pos: dict[int, int] | None = None
+                    mb_labels: tuple = ()
+                    if rollout.search_labels:
+                        global_rows = (
+                            microbatch_indices.tolist()
+                            if lane_indices is not None
+                            else range(rollout.batch_size)
+                        )
+                        mb_pos = {int(g): i for i, g in enumerate(global_rows)}
+                        mb_labels = tuple(
+                            e for e in rollout.search_labels if int(e["b"]) in mb_pos)
+                    want_search = bool(mb_labels) and actual.search_coef > 0
                     selection_seconds += time.perf_counter() - selection_started
 
                     for time_start in range(0, rollout.time_steps, sequence_chunk_steps):
@@ -406,9 +420,15 @@ def distributed_ppo_update_v4(
                                 conditioned_gate_mask=conditioned_gate_mask,
                                 action_mix=rollout.action_mix,
                                 critic_priv=flat_priv,
+                                return_target_log_probs=want_search,
                                 validate=validate,
                             )
-                            (evaluated_log_prob, evaluated_entropy, evaluated_value, final_state, evaluated_win) = sequence_evaluation
+                            (evaluated_log_prob, evaluated_entropy, evaluated_value, final_state, evaluated_win) = (
+                                sequence_evaluation[:5]
+                            )
+                            evaluated_target_log_probs = (
+                                sequence_evaluation[5] if want_search else None
+                            )
                             ref_log_prob = None
                             if reference_model is not None and ref_state is not None:
                                 # 同温度/同混合打分参考策略——锚的是分布本身，
@@ -512,6 +532,79 @@ def distributed_ppo_update_v4(
                                     * weight
                                 ).sum().to(torch.float64)
                                 loss_sum = loss_sum + kl_reference * kl_sum.to(loss_sum.dtype)
+                            # daybreak search_loss: CE(softmax(scores/τ),
+                            # whole-board logp по клеткам меток), вес = spread,
+                            # метки со spread<=margin отбрасываются.
+                            search_sum = torch.zeros((), device=device, dtype=torch.float64)
+                            if want_search and evaluated_target_log_probs is not None:
+                                chunk_labels = [
+                                    e for e in mb_labels
+                                    if time_start <= int(e["t"]) < time_end
+                                ]
+                                rows_l: list[int] = []
+                                cells_l: list[tuple] = []
+                                scores_l: list[tuple] = []
+                                steps_l: list[int] = []
+                                lane_count = int(active_lanes.numel())
+                                for e in chunk_labels:
+                                    mb = mb_pos.get(int(e["b"]))
+                                    if mb is None:
+                                        continue
+                                    pos = (active_lanes == mb).nonzero(as_tuple=False)
+                                    if pos.numel() == 0:
+                                        continue
+                                    rows_l.append(
+                                        (int(e["t"]) - time_start) * lane_count
+                                        + int(pos[0, 0]))
+                                    cells_l.append(e["cells"])
+                                    scores_l.append(e["scores"])
+                                    steps_l.append(int(e["step"]))
+                                if rows_l:
+                                    k_max = max(len(c) for c in cells_l)
+                                    cells_t = torch.tensor(
+                                        [tuple(c) + (-1,) * (k_max - len(c)) for c in cells_l],
+                                        dtype=torch.long, device=device)
+                                    scores_t = torch.tensor(
+                                        [tuple(float("nan") if s is None else float(s) for s in sc)
+                                         + (float("nan"),) * (k_max - len(sc)) for sc in scores_l],
+                                        dtype=torch.float32, device=device)
+                                    row_t = torch.tensor(rows_l, dtype=torch.long, device=device)
+                                    step_t = torch.tensor(steps_l, dtype=torch.long, device=device)
+                                    flat_lp = evaluated_target_log_probs.flatten(0, 1)
+                                    lp_rows = flat_lp.index_select(0, row_t)
+                                    lp = lp_rows[
+                                        torch.arange(lp_rows.shape[0], device=device), step_t]
+                                    real = cells_t >= 0
+                                    z = lp.gather(1, cells_t.clamp(min=0)).masked_fill(
+                                        ~real, float("-inf"))
+                                    score = scores_t.to(lp.dtype).masked_fill(~real, float("-inf"))
+                                    spread = score.amax(1) - score.masked_fill(
+                                        ~real, float("inf")).amin(1)
+                                    use = spread > actual.search_margin
+                                    if bool(use.any()):
+                                        target = torch.softmax(score[use] / actual.search_tau, dim=1)
+                                        ce = -(target * z[use].masked_fill(
+                                            ~real[use], 0)).sum(1)
+                                        w = spread[use] / spread[use].mean()
+                                        search_term = (ce * w).mean()
+                                        search_sum = search_term.to(torch.float64)
+                                        loss_sum = loss_sum + actual.search_coef * search_term.to(
+                                            loss_sum.dtype)
+                                        with torch.no_grad():
+                                            mine = z[use].argmax(1)
+                                            best = score[use].argmax(1)
+                                            sc = score[use].nan_to_num(neginf=0.0)
+                                            own = sc[:, 0]  # cells[0]=сэмплированная клетка
+                                            top = lp[use].argmax(1)
+                                            sums[10] += float(search_sum)
+                                            sums[11] += float(use.sum())
+                                            sums[12] += float((mine == best).float().sum())
+                                            sums[13] += float(
+                                                (cells_t[use] != top[:, None]).all(1).float().sum())
+                                            sums[14] += float(
+                                                (sc.gather(1, mine[:, None])[:, 0] - own).sum())
+                                            sums[15] += float(
+                                                (sc.gather(1, best[:, None])[:, 0] - own).sum())
                             loss = loss_sum * (world_size / global_valid.to(policy_sum.dtype))
                         loss.backward()
                         if cuda_end is not None and cuda_start is not None:
@@ -577,6 +670,11 @@ def distributed_ppo_update_v4(
                 "evaluated_frame_count": float(sums[6]),
                 "dense_frame_count": float(sums[7]),
                 "evaluated_frame_fraction": (float(sums[6]) / max(float(sums[7]), 1.0)),
+                "search_loss": float(sums[10]) / max(float(sums[11]), 1.0),
+                "search_labels": float(sums[11]),
+                "search_agree": float(sums[12]) / max(float(sums[11]), 1.0),
+                "search_outside": float(sums[13]) / max(float(sums[11]), 1.0),
+                "search_captured": float(sums[14]) / max(float(sums[15]), 1e-9),
                 "rollout_selection_seconds": selection_seconds,
                 "rollout_assembly_seconds": assembly_seconds,
                 "forward_backward_seconds": forward_backward_seconds,

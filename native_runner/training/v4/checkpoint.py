@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import MISSING, asdict, fields
 from pathlib import Path
 from typing import Any, Mapping
 import uuid
@@ -104,6 +104,19 @@ def load_actor_critic_checkpoint(
     contract = payload.get("contract")
     expected_contract = checkpoint_contract(model)
     migrated_critic = False
+    if contract != expected_contract and isinstance(contract, dict):
+        # 缺失键=新增字段默认值：旧 checkpoint 里根本没有该字段，补
+        # dataclass 默认后再比——等价配置的旧档直接放行（严格加载）。
+        defaults = {
+            item.name: item.default
+            for item in fields(type(model.config))
+            if item.default is not MISSING
+        }
+        old_cfg = {**defaults, **(contract.get("model_config") or {})}
+        if old_cfg == expected_contract.get("model_config") and {
+            k: v for k, v in contract.items() if k != "model_config"
+        } == {k: v for k, v in expected_contract.items() if k != "model_config"}:
+            contract = expected_contract
     if contract != expected_contract:
         # daybreak Critic 升级通道：仅允许 model_config 中
         # critic_privileged/critic_priv_dim 的旧缺省差异——新 critic 参数

@@ -949,6 +949,9 @@ class ActionEvaluationComponentsV4(TensorRecordV4):
     delay_offset_entropy: Tensor
     continue_log_prob: Tensor
     continue_entropy: Tensor
+    # [B, micro, CELLS] whole-board location log-probs (masked: -inf at
+    # illegal cells) — daybreak tile_logp input for search_loss.
+    target_log_probs: Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -998,6 +1001,9 @@ class PolicyOutputV4(TensorRecordV4):
     win_value: Tensor
     action_components: ActionEvaluationComponentsV4 | None = None
     gate_diag: GateDiagV4 | None = None
+    # [B, micro, K] top-K location cells per step (-1 for non-GRID) —
+    # daybreak Decider(top=...) candidates for the placement search.
+    search_topk: Tensor | None = None
 
 
 _PADDING_VALUES = {
