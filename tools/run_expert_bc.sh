@@ -37,8 +37,12 @@ exec env SLURM_JOB_ID=local-1 ./.venv/bin/torchrun --standalone \
   --frozen-action-temperature 0.1 \
   --upgo 0 \
   --critic-only-updates 10 \
+  --critic-privileged \
+  --kl-reference-coefficient 0.02 \
+  --hold-slack-ticks 22 \
   --shaping-beta 0.1 \
   --margin 0.2 \
+  --enemy-present-overflow-penalty 0.002 \
   --output-dir artifacts/ppo/expert-bc-run \
   --engine-ready artifacts/ppo/topology.json \
   --updates "$UPDATES" \

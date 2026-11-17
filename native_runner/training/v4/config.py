@@ -306,6 +306,13 @@ class ModelConfigV4:
     lstm_input_dim: int = 512
     lstm_hidden_dim: int = 512
 
+    # daybreak critic：独立 win(P(win) logit)/short 双头 + 特权输入
+    # （对手手牌 CardSetV4→编码→128 拼进 critic 输入）。默认关——
+    # 开了才建 win_head/short_head/priv_encoder 参数，老 checkpoint
+    # 无此字段回退 False → 形状不变可直接加载。
+    critic_privileged: bool = False
+    critic_priv_dim: int = 128
+
     # Decoder widths and explicit initial priors.
     decoder_hidden_dim: int = 512
     shadow_feature_dim: int = len(SHADOW_FEATURE_NAMES)

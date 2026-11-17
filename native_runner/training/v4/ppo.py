@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 
 from .learning import generalized_advantage_estimate
-from .tensors import ActionSequenceV4, GATE_ACT, RecurrentPolicyStateV4, UniversalSemanticBatchV4
+from .tensors import ActionSequenceV4, CardSetV4, GATE_ACT, RecurrentPolicyStateV4, UniversalSemanticBatchV4
 
 
 def _time_batch(value: Tensor, shape: tuple[int, int], label: str) -> None:
@@ -47,6 +47,14 @@ class StoredRolloutV4:
     # [B] 各 lane 终局带符号结果 ∈[-1,1]（result_by_owner）——
     # daybreak 双通道优势的 outcome 通道；None=未填充。
     episode_result: Tensor | None = None
+    # [T,B] 行为 win 头 logit（critic 双头：结局通道基线
+    # v_win=tanh(w/2)）；None=无双头（旧 rollout/未开 critic_privileged）
+    # → outcome 通道退化为纯奖励迹。
+    behavior_win_value: Tensor | None = None
+    next_win_value: Tensor | None = None
+    # [T] 批评家特权输入=对座 lane 的 own_cards（收集期按成对行
+    # index_select 固化，lane 选择后仍正确）；None → 全零特权向量。
+    critic_priv: tuple[CardSetV4, ...] | None = None
 
     @property
     def time_steps(self) -> int:
@@ -81,6 +89,21 @@ class StoredRolloutV4:
                 raise ValueError("episode_result must be float [B]")
             if torch.any(self.episode_result.abs() > 1.0):
                 raise ValueError("episode_result must lie in [-1,1]")
+        for value, label in (
+            (self.behavior_win_value, "behavior_win_value"),
+            (self.next_win_value, "next_win_value"),
+        ):
+            if value is not None:
+                _time_batch(value, shape, label)
+                if not value.is_floating_point() or not torch.isfinite(value).all():
+                    raise ValueError(f"{label} must be finite floating point")
+        if (self.behavior_win_value is None) != (self.next_win_value is None):
+            raise ValueError("win value fields must be recorded together")
+        if self.critic_priv is not None:
+            if len(self.critic_priv) != time_steps:
+                raise ValueError("critic_priv must have one CardSetV4 per step")
+            if any(item.mask.shape[0] != batch_size for item in self.critic_priv):
+                raise ValueError("critic_priv batch size changed over time")
         if self.forced_gate_mask is not None:
             _time_batch(self.forced_gate_mask, shape, "forced_gate_mask")
             if self.forced_gate_mask.dtype != torch.bool:
@@ -133,10 +156,14 @@ class StoredRolloutV4:
                          else self.episode_win.index_select(0, indices.to(self.episode_win.device))),
             episode_result=(None if self.episode_result is None
                             else self.episode_result.index_select(0, indices.to(self.episode_result.device))),
+            critic_priv=(None if self.critic_priv is None
+                         else tuple(
+                             item.index_select(indices.to(item.mask.device)) for item in self.critic_priv
+                         )),
             **{
                 name: select_time(value)
                 for name, value in ((item.name, getattr(self, item.name)) for item in fields(self))
-                if isinstance(value, Tensor) and name != "episode_win"
+                if isinstance(value, Tensor) and name not in ("episode_win", "episode_result")
             },
         )
 
@@ -158,11 +185,21 @@ class StoredRolloutV4:
                 torch.zeros_like(self.rewards),
             )
             r_short = self.rewards - r_win
-            zeros = torch.zeros_like(self.behavior_value)
-            a_win, _ = generalized_advantage_estimate(
-                r_win, zeros, zeros, self.terminated, self.truncated,
-                gamma=outcome_gamma, gae_lambda=gae_lambda,
-            )
+            if self.behavior_win_value is not None and self.next_win_value is not None:
+                # daybreak critic_targets 完整形态：结局通道用独立基线
+                # v_win=tanh(w/2)（win 头由 BCE 训练），δ=r+γo·v'−v。
+                v_win = torch.tanh(self.behavior_win_value / 2.0).to(self.rewards.dtype)
+                v_win_next = torch.tanh(self.next_win_value / 2.0).to(self.rewards.dtype)
+                a_win, _ = generalized_advantage_estimate(
+                    r_win, v_win, v_win_next, self.terminated, self.truncated,
+                    gamma=outcome_gamma, gae_lambda=gae_lambda,
+                )
+            else:
+                zeros = torch.zeros_like(self.behavior_value)
+                a_win, _ = generalized_advantage_estimate(
+                    r_win, zeros, zeros, self.terminated, self.truncated,
+                    gamma=outcome_gamma, gae_lambda=gae_lambda,
+                )
             a_short, _ = generalized_advantage_estimate(
                 r_short, self.behavior_value, self.next_value, self.terminated, self.truncated,
                 gamma=gamma, gae_lambda=gae_lambda,
@@ -203,6 +240,12 @@ class PPOConfigV4:
     # daybreak 双通道优势的 outcome 折旧（他恒 1.0——结局不计折旧
     # 回传每步决策；shaping 通道仍按 gamma 折）。
     outcome_gamma: float = 1.0
+    # daybreak critic win 头 BCE 损失系数（同 value_coefficient 量级；
+    # 0=关掉 win 头监督仍可用其前向基线）。
+    win_value_coefficient: float = 0.5
+    # daybreak KL 锚点系数：kl_coef·KL(learner‖reference)，
+    # reference=冻结 IL/冠军策略，同温度同混合打分。
+    kl_reference_coefficient: float = 0.0
 
     def __post_init__(self) -> None:
         bounded = ((self.gamma, "gamma"), (self.gae_lambda, "gae_lambda"))
@@ -215,7 +258,10 @@ class PPOConfigV4:
             not math.isfinite(self.value_clip_range) or self.value_clip_range <= 0.0
         ):
             raise ValueError("PPO value_clip_range must be positive or None")
-        if any(not math.isfinite(value) or value < 0.0 for value in (self.value_coefficient, self.entropy_coefficient)):
+        if any(
+            not math.isfinite(value) or value < 0.0
+            for value in (self.value_coefficient, self.entropy_coefficient, self.win_value_coefficient)
+        ):
             raise ValueError("PPO loss coefficients must be non-negative")
         if self.target_kl is not None and (not math.isfinite(self.target_kl) or self.target_kl <= 0.0):
             raise ValueError("PPO target_kl must be positive or None")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Sequence
+from typing import Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -14,6 +14,7 @@ from .model import UniversalCardPolicyV4
 from .ppo import PPOConfigV4, StoredRolloutV4
 from .tensors import (
     ActionSequenceV4,
+    CardSetV4,
     UniversalSemanticBatchV4,
     concatenate_padded_tensor_records,
     concatenate_tensor_records,
@@ -198,6 +199,7 @@ def distributed_ppo_update_v4(
     config: PPOConfigV4 | None = None,
     autocast_dtype: torch.dtype | None = torch.bfloat16,
     expected_policy_state_id: str | None = None,
+    reference_model: UniversalCardPolicyV4 | None = None,
     validate: bool = False,
 ) -> list[dict[str, float]]:
     """Train synchronously across ranks with chunked recurrent backpropagation.
@@ -227,6 +229,14 @@ def distributed_ppo_update_v4(
         raise ValueError("distributed PPO batch settings must be positive")
     _check_temperatures(model, rollout)
     actual = config or PPOConfigV4()
+    # daybreak KL 锚点：kl_coef·KL(learner‖reference)——采样估计
+    # E_{a~π_l}[logπ_l(a)−logπ_r(a)] 对 KL 无偏；参考模型与 learner
+    # 用同一温度/混合打分（冻结 no_grad，不更新）。
+    kl_reference = (
+        float(actual.kl_reference_coefficient) if reference_model is not None else 0.0
+    )
+    if reference_model is not None and kl_reference <= 0.0:
+        reference_model = None
     rank, world_size = _world()
     device = next(model.parameters()).device
     advantages, returns = rollout.advantages_and_returns(
@@ -268,7 +278,7 @@ def distributed_ppo_update_v4(
                 continue
 
             optimizer.zero_grad(set_to_none=True)
-            sums = torch.zeros(8, device=device, dtype=torch.float64)
+            sums = torch.zeros(10, device=device, dtype=torch.float64)
             evaluated_frames = 0
             dense_frames = 0
             selection_seconds = 0.0
@@ -306,6 +316,11 @@ def distributed_ppo_update_v4(
                     selected_advantages = select_time(advantages)
                     selected_returns = select_time(returns)
                     state = selected_initial_state.to(device)
+                    # KL 参考模型有自己的 recurrent 轨迹（权重不同，
+                    # hidden 不能复用 learner 的）。
+                    ref_state = (
+                        selected_initial_state.to(device) if reference_model is not None else None
+                    )
                     selection_seconds += time.perf_counter() - selection_started
 
                     for time_start in range(0, rollout.time_steps, sequence_chunk_steps):
@@ -339,6 +354,18 @@ def distributed_ppo_update_v4(
                         if not isinstance(flat_observations, UniversalSemanticBatchV4):
                             raise TypeError("PPO observation concatenation changed type")
                         flat_observations = flat_observations.to_model_input(device)
+                        flat_priv = None
+                        if rollout.critic_priv is not None:
+                            if whole_rollout_active:
+                                chunk_priv = rollout.critic_priv[time_start:time_end]
+                            else:
+                                chunk_priv = tuple(
+                                    item.index_select(source_lanes.to(item.mask.device))
+                                    for item in rollout.critic_priv[time_start:time_end]
+                                )
+                            flat_priv = cast(
+                                CardSetV4, concatenate_tensor_records(chunk_priv)
+                            ).to(device)
                         flat_actions = concatenate_tensor_records(chunk_actions)
                         if not isinstance(flat_actions, ActionSequenceV4):
                             raise TypeError("PPO action concatenation changed type")
@@ -378,9 +405,42 @@ def distributed_ppo_update_v4(
                                 continue_temperature=rollout.continue_temperature,
                                 conditioned_gate_mask=conditioned_gate_mask,
                                 action_mix=rollout.action_mix,
+                                critic_priv=flat_priv,
                                 validate=validate,
                             )
-                            (evaluated_log_prob, evaluated_entropy, evaluated_value, final_state) = sequence_evaluation
+                            (evaluated_log_prob, evaluated_entropy, evaluated_value, final_state, evaluated_win) = sequence_evaluation
+                            ref_log_prob = None
+                            if reference_model is not None and ref_state is not None:
+                                # 同温度/同混合打分参考策略——锚的是分布本身，
+                                # 不是采样动作（ref 为旧 checkpoint，
+                                # critic_privileged=False → 不喂 priv）。
+                                ref_chunk_state = (
+                                    ref_state if all_lanes_active else ref_state.index_select(active_lanes_device)
+                                )
+                                with torch.no_grad():
+                                    ref_encoded = reference_model.encode_observation(
+                                        flat_observations, validate=False)
+                                    ref_eval = reference_model.evaluate_encoded_action_sequence(
+                                        flat_observations,
+                                        ref_encoded,
+                                        ref_chunk_state,
+                                        flat_actions,
+                                        episode_start,
+                                        time_steps=chunk_steps,
+                                        gate_temperature=rollout.gate_temperature,
+                                        action_temperature=rollout.action_temperature,
+                                        continue_temperature=rollout.continue_temperature,
+                                        conditioned_gate_mask=conditioned_gate_mask,
+                                        action_mix=rollout.action_mix,
+                                        validate=False,
+                                    )
+                                ref_log_prob = ref_eval[0]
+                                ref_final = ref_eval[3]
+                                if all_lanes_active:
+                                    ref_state = ref_final
+                                else:
+                                    ref_state.hidden.index_copy_(0, active_lanes_device, ref_final.hidden)
+                                    ref_state.cell.index_copy_(0, active_lanes_device, ref_final.cell)
                             valid = chunk_valid
                             if not all_lanes_active:
                                 valid = valid.index_select(1, active_lanes)
@@ -421,8 +481,37 @@ def distributed_ppo_update_v4(
                             value_sum = 0.5 * (raw_value * weight).sum()
                             entropy_sum = (evaluated_entropy * weight).sum()
                             loss_sum = policy_sum + actual.value_coefficient * value_sum
+                            win_sum = torch.zeros((), device=device, dtype=torch.float64)
+                            if actual.win_value_coefficient and rollout.episode_result is not None:
+                                # daybreak critic_targets win 头：BCE(win_logit,
+                                # 终局胜负)——lane 级标签广播到每步有效决策。
+                                selected_result = rollout.episode_result
+                                if lane_indices is not None:
+                                    selected_result = selected_result.index_select(
+                                        0, lane_indices.to(selected_result.device))
+                                if not all_lanes_active:
+                                    selected_result = selected_result.index_select(
+                                        0, active_lanes.to(selected_result.device))
+                                win_target = (
+                                    (selected_result > 0).to(evaluated_win.dtype)
+                                    .unsqueeze(0).expand_as(evaluated_win)
+                                )
+                                win_sum = (
+                                    torch.nn.functional.binary_cross_entropy_with_logits(
+                                        evaluated_win, win_target, reduction="none"
+                                    )
+                                    * weight
+                                ).sum().to(torch.float64)
+                                loss_sum = loss_sum + actual.win_value_coefficient * win_sum.to(loss_sum.dtype)
                             if actual.entropy_coefficient:
                                 loss_sum = loss_sum - actual.entropy_coefficient * entropy_sum
+                            kl_sum = torch.zeros((), device=device, dtype=torch.float64)
+                            if ref_log_prob is not None:
+                                kl_sum = (
+                                    (evaluated_log_prob - ref_log_prob.to(evaluated_log_prob.dtype))
+                                    * weight
+                                ).sum().to(torch.float64)
+                                loss_sum = loss_sum + kl_reference * kl_sum.to(loss_sum.dtype)
                             loss = loss_sum * (world_size / global_valid.to(policy_sum.dtype))
                         loss.backward()
                         if cuda_end is not None and cuda_start is not None:
@@ -438,6 +527,8 @@ def distributed_ppo_update_v4(
                                 state.hidden.index_copy_(0, active_lanes_device, final_state.hidden)
                                 state.cell.index_copy_(0, active_lanes_device, final_state.cell)
                         with torch.no_grad():
+                            sums[8] += win_sum.detach()
+                            sums[9] += kl_sum.detach()
                             sums[:6] += torch.stack(
                                 (
                                     policy_sum.detach().double(),
@@ -477,6 +568,8 @@ def distributed_ppo_update_v4(
                 / count,
                 "policy": float(sums[0]) / count,
                 "value": float(sums[1]) / count,
+                "win_value": float(sums[8]) / count,
+                "kl_reference": float(sums[9]) / count,
                 "entropy": float(sums[2]) / count,
                 "approx_kl": float(sums[3]) / count,
                 "clip_fraction": float(sums[4]) / count,

@@ -985,6 +985,7 @@ class PolicyContextV4(TensorRecordV4):
     encoded: EncodedObservationV4
     next_state: RecurrentPolicyStateV4
     value: Tensor
+    win_value: Tensor
 
 
 @dataclass(slots=True)
@@ -994,6 +995,7 @@ class PolicyOutputV4(TensorRecordV4):
     entropy: Tensor
     value: Tensor
     next_state: RecurrentPolicyStateV4
+    win_value: Tensor
     action_components: ActionEvaluationComponentsV4 | None = None
     gate_diag: GateDiagV4 | None = None
 

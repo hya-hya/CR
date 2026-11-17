@@ -35,6 +35,7 @@ from .decoding import ShadowCandidateLegality
 from .tensors import (
     ActionEvaluationComponentsV4,
     ActionSequenceV4,
+    CardSetV4,
     EncodedObservationV4,
     GATE_ACT,
     GateDiagV4,
@@ -198,6 +199,16 @@ class UniversalCardPolicyV4(nn.Module):
         self.event_value_skip = nn.Linear(config.event_summary_dim, config.lstm_hidden_dim)
         self.value_context_norm = nn.LayerNorm(config.lstm_hidden_dim)
         self.value_head = mlp(config.lstm_hidden_dim, 256, 1)
+        if config.critic_privileged:
+            # daybreak Critic 双头：win=P(win) logit（γ=1.0 MC）、
+            # short=shaping 通道价值（γ 折）。输入 [value_context,
+            # ReLU(priv_enc(对手手牌))]——特权信息只进 critic 头，
+            # 不回流 trunk/策略特征。critic_lr 单独参数组。
+            priv_in = config.max_opponent_cards * config.token_dim
+            self.priv_encoder = mlp(priv_in, config.critic_priv_dim, config.critic_priv_dim)
+            critic_in = config.lstm_hidden_dim + config.critic_priv_dim
+            self.win_head = mlp(critic_in, 256, 1)
+            self.short_head = mlp(critic_in, 256, 1)
 
         self.gate_head = mlp(config.lstm_hidden_dim, 256, 2)
         self.decoder_initial = nn.Linear(config.lstm_hidden_dim, config.decoder_hidden_dim)
@@ -424,8 +435,24 @@ class UniversalCardPolicyV4(nn.Module):
             candidate_summary=candidate_summary,
         )
 
+    def _critic_priv_vec(self, critic_priv: CardSetV4 | None, batch_size: int, device: torch.device) -> Tensor:
+        """对手私有手牌 → ReLU(priv_encoder) [B,critic_priv_dim]。
+
+        特权信息只进 critic 头（value_context 之后拼接），不会回流
+        trunk/策略特征——部署时 priv=None 给全零基线。
+        """
+        if not self.config.critic_privileged:
+            raise ValueError("critic_privileged disabled")
+        if critic_priv is None:
+            return torch.zeros(batch_size, self.config.critic_priv_dim, device=device)
+        profile_memory = self.mechanic_profile_encoder(self.effect_encoder.all_effects())
+        tokens = self.card_token_encoder(critic_priv, owner_type=1, profile_memory=profile_memory)
+        tokens = tokens * critic_priv.mask.unsqueeze(-1).to(tokens.dtype)
+        return torch.relu(self.priv_encoder(tokens.reshape(batch_size, -1)))
+
     def advance_core(
-        self, encoded: EncodedObservationV4, state: RecurrentPolicyStateV4, *, episode_start: Tensor | None = None
+        self, encoded: EncodedObservationV4, state: RecurrentPolicyStateV4, *,
+        episode_start: Tensor | None = None, critic_priv_vec: Tensor | None = None,
     ) -> PolicyContextV4:
         batch_size = encoded.scene_state.shape[0]
         expected_state = (batch_size, self.config.lstm_hidden_dim)
@@ -440,7 +467,7 @@ class UniversalCardPolicyV4(nn.Module):
         hidden = state.hidden * keep
         cell = state.cell * keep
         next_hidden, next_cell = self.lstm_core(self._core_input(encoded), (hidden, cell))
-        return self._policy_context(encoded, next_hidden, next_cell)
+        return self._policy_context(encoded, next_hidden, next_cell, critic_priv_vec=critic_priv_vec)
 
     def _core_input(self, encoded: EncodedObservationV4) -> Tensor:
         return self.input_projection(
@@ -457,7 +484,10 @@ class UniversalCardPolicyV4(nn.Module):
             )
         )
 
-    def _policy_context(self, encoded: EncodedObservationV4, hidden: Tensor, cell: Tensor) -> PolicyContextV4:
+    def _policy_context(
+        self, encoded: EncodedObservationV4, hidden: Tensor, cell: Tensor,
+        *, critic_priv_vec: Tensor | None = None,
+    ) -> PolicyContextV4:
         normalized = self.core_output_norm(hidden)
         policy_context = self.policy_context_norm(
             normalized
@@ -472,12 +502,27 @@ class UniversalCardPolicyV4(nn.Module):
             + self.scalar_value_skip(encoded.scalar_summary)
             + self.event_value_skip(encoded.event_summary)
         )
+        if self.config.critic_privileged:
+            if critic_priv_vec is None:
+                critic_priv_vec = torch.zeros(
+                    value_context.shape[0], self.config.critic_priv_dim,
+                    dtype=value_context.dtype, device=value_context.device,
+                )
+            critic_in = torch.cat((value_context, critic_priv_vec.to(value_context.dtype)), dim=-1)
+            # short 头=shaping 通道价值；win 头=P(win) logit
+            # （adv 基线 v_win=tanh(w/2)，与 daybreak critic_targets 同式）
+            value = self.short_head(critic_in).squeeze(-1)
+            win_value = self.win_head(critic_in).squeeze(-1)
+        else:
+            value = self.value_head(value_context).squeeze(-1)
+            win_value = torch.zeros_like(value)
         return PolicyContextV4(
             policy_context=policy_context,
             value_context=value_context,
             encoded=encoded,
             next_state=RecurrentPolicyStateV4(hidden=hidden, cell=cell),
-            value=self.value_head(value_context).squeeze(-1),
+            value=value,
+            win_value=win_value,
         )
 
     def forward(
@@ -487,8 +532,17 @@ class UniversalCardPolicyV4(nn.Module):
         *,
         episode_start: Tensor | None = None,
         validate: bool = True,
+        critic_priv: CardSetV4 | None = None,
     ) -> PolicyContextV4:
-        return self.advance_core(self.encode_observation(batch, validate=validate), state, episode_start=episode_start)
+        priv_vec = (
+            self._critic_priv_vec(critic_priv, batch.batch_size, batch.match_scalars.device)
+            if self.config.critic_privileged
+            else None
+        )
+        return self.advance_core(
+            self.encode_observation(batch, validate=validate), state,
+            episode_start=episode_start, critic_priv_vec=priv_vec,
+        )
 
     def _decoder_context(self, base: Tensor, encoded: EncodedObservationV4) -> Tensor:
         attended, _ = self.cross_attention(
@@ -806,6 +860,7 @@ class UniversalCardPolicyV4(nn.Module):
             entropy=total_entropy,
             value=context.value,
             next_state=context.next_state,
+            win_value=context.win_value,
             action_components=components,
             gate_diag=gate_diag,
         )
@@ -846,8 +901,9 @@ class UniversalCardPolicyV4(nn.Module):
         episode_start: Tensor | None = None,
         validate: bool = True,
         include_gate_diag: bool = False,
+        critic_priv: CardSetV4 | None = None,
     ) -> PolicyOutputV4:
-        context = self.forward(batch, state, episode_start=episode_start, validate=validate)
+        context = self.forward(batch, state, episode_start=episode_start, validate=validate, critic_priv=critic_priv)
         return self._select_action(batch, context, sample=False,
                                    validate=validate,
                                    include_gate_diag=include_gate_diag)
@@ -862,8 +918,9 @@ class UniversalCardPolicyV4(nn.Module):
         gate_temperature: float | None = None,
         action_temperature: float | None = None,
         continue_temperature: float | None = None,
+        critic_priv: CardSetV4 | None = None,
     ) -> PolicyOutputV4:
-        context = self.forward(batch, state, episode_start=episode_start, validate=validate)
+        context = self.forward(batch, state, episode_start=episode_start, validate=validate, critic_priv=critic_priv)
         if gate_temperature is not None or action_temperature is not None or continue_temperature is not None:
             return self._decode(
                 batch,
@@ -1056,11 +1113,17 @@ class UniversalCardPolicyV4(nn.Module):
         action_temperature: float | None = None,
         continue_temperature: float | None = None,
         action_mix: float | None = None,
+        critic_priv: CardSetV4 | None = None,
         validate: bool = True,
     ) -> PolicyOutputV4:
         """Evaluate actions after a caller has batch-encoded observations."""
 
-        context = self.advance_core(encoded, state, episode_start=episode_start)
+        priv_vec = (
+            self._critic_priv_vec(critic_priv, batch.batch_size, batch.match_scalars.device)
+            if self.config.critic_privileged
+            else None
+        )
+        context = self.advance_core(encoded, state, episode_start=episode_start, critic_priv_vec=priv_vec)
         return self._decode(
             batch,
             context,
@@ -1090,12 +1153,17 @@ class UniversalCardPolicyV4(nn.Module):
         conditioned_gate_mask: Tensor | None = None,
         return_log_prob_components: bool = False,
         action_mix: float | None = None,
+        critic_priv: CardSetV4 | None = None,
         validate: bool = True,
     ) -> (
-        tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4]
-        | tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4, Tensor]
+        tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4, Tensor]
+        | tuple[Tensor, Tensor, Tensor, RecurrentPolicyStateV4, Tensor, Tensor]
     ):
         """Evaluate a one-episode sequence with the fused LSTM backend.
+
+        Returns ``(log_prob, entropy, value, state, win_value)`` — plus the
+        per-head log-prob components when ``return_log_prob_components`` is
+        set.
 
         PPO waves contain one episode per recurrent lane.  Flattening the
         independent action heads over ``T*B`` is exact, while the equivalent
@@ -1136,7 +1204,15 @@ class UniversalCardPolicyV4(nn.Module):
         )
         recurrent_flat = recurrent.flatten(0, 1)
         # The decoder needs each hidden state, but never the intermediate cell states.
-        context = self._policy_context(encoded, recurrent_flat, torch.zeros_like(recurrent_flat))
+        priv_vec = (
+            self._critic_priv_vec(critic_priv, batch.batch_size, batch.match_scalars.device)
+            if self.config.critic_privileged
+            else None
+        )
+        context = self._policy_context(
+            encoded, recurrent_flat, torch.zeros_like(recurrent_flat),
+            critic_priv_vec=priv_vec,
+        )
         actual_gate_temperature = self.ppo_gate_temperature if gate_temperature is None else gate_temperature
         actual_action_temperature = self.ppo_action_temperature if action_temperature is None else action_temperature
         actual_continue_temperature = (
@@ -1161,6 +1237,7 @@ class UniversalCardPolicyV4(nn.Module):
             evaluated_entropy.reshape(shape),
             context.value.reshape(shape),
             RecurrentPolicyStateV4(hidden=final_hidden[0], cell=final_cell[0]),
+            context.win_value.reshape(shape),
         )
         if return_log_prob_components:
             return (*result, evaluated[2].reshape(*shape, 5))

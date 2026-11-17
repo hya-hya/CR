@@ -101,9 +101,35 @@ def load_actor_critic_checkpoint(
     payload = torch.load(Path(path), map_location=map_location, weights_only=False)
     if not isinstance(payload, dict) or payload.get("schema") != CHECKPOINT_SCHEMA_V4:
         raise ValueError("unsupported V4 actor-critic checkpoint")
-    if payload.get("contract") != checkpoint_contract(model):
-        raise ValueError("checkpoint model/catalog contract does not match")
-    model.load_state_dict(payload["model_state_dict"], strict=True)
+    contract = payload.get("contract")
+    expected_contract = checkpoint_contract(model)
+    migrated_critic = False
+    if contract != expected_contract:
+        # daybreak Critic 升级通道：仅允许 model_config 中
+        # critic_privileged/critic_priv_dim 的旧缺省差异——新 critic 参数
+        # （priv_encoder/win_head/short_head）以初始化权重接入，其余键
+        # 必须严格一致；任何其他 contract/键差异照旧拒绝。
+        if model.config.critic_privileged and isinstance(contract, dict):
+            old_cfg = dict(contract.get("model_config") or {})
+            if not old_cfg.get("critic_privileged"):
+                old_cfg["critic_privileged"] = True
+                old_cfg.setdefault("critic_priv_dim", model.config.critic_priv_dim)
+                migrated_critic = (
+                    old_cfg == expected_contract.get("model_config")
+                    and {k: v for k, v in contract.items() if k != "model_config"}
+                    == {k: v for k, v in expected_contract.items() if k != "model_config"}
+                )
+        if not migrated_critic:
+            raise ValueError("checkpoint model/catalog contract does not match")
+    if migrated_critic:
+        result = model.load_state_dict(payload["model_state_dict"], strict=False)
+        critic_prefixes = ("priv_encoder", "win_head", "short_head")
+        if result.unexpected_keys or any(
+            not key.startswith(critic_prefixes) for key in result.missing_keys
+        ):
+            raise ValueError("critic migration checkpoint has unexpected/missing keys")
+    else:
+        model.load_state_dict(payload["model_state_dict"], strict=True)
     model.set_ppo_gate_temperature(float(payload["ppo_gate_temperature"]))
     model.set_ppo_action_temperature(float(payload["ppo_action_temperature"]))
     model.set_ppo_continue_temperature(float(payload.get("ppo_continue_temperature", 1.0)))

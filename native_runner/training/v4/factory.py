@@ -22,6 +22,7 @@ from ..card_features import HERO_FORM_TO_BASE_CARD
 from ..tracking import DeterministicPublicTracker
 from .catalog import AbilityCatalogV1, CardCatalogV1, EntityArchetypeCatalogV1, normal_mode_card_specs
 from .mechanics import EffectSemanticCatalogV1, MechanicProfileCatalogV1
+from .config import ModelConfigV4
 from .model import UniversalCardPolicyV4
 from .tensorizer import UniversalObservationTensorizerV4
 
@@ -75,7 +76,9 @@ def production_semantic_bundle() -> ProductionSemanticBundleV4:
     )
 
 
-def build_production_model_v4(*, device: torch.device | str | None = None) -> UniversalCardPolicyV4:
+def build_production_model_v4(
+    *, device: torch.device | str | None = None, critic_privileged: bool = False
+) -> UniversalCardPolicyV4:
     bundle = production_semantic_bundle()
     model = UniversalCardPolicyV4(
         bundle.card_catalog,
@@ -83,6 +86,7 @@ def build_production_model_v4(*, device: torch.device | str | None = None) -> Un
         entity_archetype_catalog=bundle.entity_archetype_catalog,
         effect_catalog=bundle.effect_catalog,
         mechanic_profile_catalog=bundle.mechanic_profile_catalog,
+        config=ModelConfigV4(critic_privileged=critic_privileged) if critic_privileged else None,
     )
     return model if device is None else model.to(device)
 

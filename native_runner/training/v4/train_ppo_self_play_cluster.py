@@ -953,6 +953,14 @@ def main() -> int:
     parser.add_argument("--shaping-beta", type=float, default=0.05)
     # daybreak margin：终局双方存活塔血量比例和差 /3 的系数（他 0.2）。
     parser.add_argument("--margin", type=float, default=0.0)
+    # daybreak OVERFLOW_PENALTY=0.002：圣水满且敌单位在场时每次决策恒罚。
+    parser.add_argument(
+        "--enemy-present-overflow-penalty",
+        dest="enemy_present_overflow_penalty",
+        type=float,
+        default=0.0,
+        help="daybreak flat per-decision overflow penalty (his 0.002)",
+    )
     parser.add_argument(
         "--personal-elixir-overflow-penalty",
         dest="personal_elixir_overflow_penalty",
@@ -1014,6 +1022,17 @@ def main() -> int:
                         help="冻结对手回退纯 argmax（非 daybreak 锐化采样）")
     parser.add_argument("--upgo", type=float, default=0.5)
     parser.add_argument("--critic-only-updates", type=int, default=0)
+    # daybreak Critic：特权批评家双头（win=P(win) BCE γ=1.0 MC +
+    # short=shaping γ 价值；对手私有手牌只进 critic 不回流策略）。
+    # 旧 checkpoint 经受限迁移通道接入（仅 critic 键允许缺失）。
+    parser.add_argument("--critic-privileged", action="store_true")
+    parser.add_argument("--win-value-coefficient", type=float, default=0.5)
+    # daybreak KL 锚点：kl_coef·KL(learner‖anchor)，anchor=冻结 IL
+    # checkpoint，同温度同混合打分（分布锚不是动作锚）。
+    parser.add_argument("--kl-reference-coefficient", type=float, default=0.0)
+    # daybreak busy 掩码默认开（在飞→只 WAIT）；--overlap 语义用它关。
+    parser.add_argument("--no-pending-busy-mask", action="store_true")
+    parser.add_argument("--hold-slack-ticks", type=int, default=22)
     parser.add_argument("--seed", type=int, default=20260827)
     parser.add_argument("--validate", action="store_true")
     args = parser.parse_args()
@@ -1215,10 +1234,11 @@ def main() -> int:
     except KeyError as error:
         raise ValueError("learner deck ID is absent from the deck pool") from error
     environment_config = ppo_environment_config_v4(
-        gamma_per_decision=args.gamma, shaping_beta=args.shaping_beta, margin=args.margin)
+        gamma_per_decision=args.gamma, shaping_beta=args.shaping_beta, margin=args.margin,
+        pending_busy_mask=(not args.no_pending_busy_mask), hold_slack_ticks=args.hold_slack_ticks)
     max_decision_steps = math.ceil(environment_config.max_battle_ticks / 5) + 4
 
-    current_model = build_production_model_v4(device=device)
+    current_model = build_production_model_v4(device=device, critic_privileged=args.critic_privileged)
     # Actor batches and learner ACT batches have different row groupings.
     # BF16 location logits are unusually sensitive to those GEMM/conv shapes,
     # so keep this small head in FP32 while the rest of PPO remains autocast.
@@ -1527,6 +1547,8 @@ def main() -> int:
         max_grad_norm=args.max_grad_norm,
         target_kl=args.target_kl,
         upgo=args.upgo,
+        win_value_coefficient=args.win_value_coefficient,
+        kl_reference_coefficient=args.kl_reference_coefficient,
     )
 
     def prepare_collection(
@@ -1587,6 +1609,9 @@ def main() -> int:
                     gamma_per_decision=args.gamma,
                     shaping_beta=args.shaping_beta,
                     margin=args.margin,
+                    pending_busy_mask=(not args.no_pending_busy_mask),
+                    hold_slack_ticks=args.hold_slack_ticks,
+                    enemy_present_overflow_penalty=(args.enemy_present_overflow_penalty),
                     fireball_king_activation_penalty=args.fireball_king_activation_penalty,
                     hog_deploy_reward=args.hog_deploy_reward,
                     hog_deploy_reward_episode_cap=args.hog_deploy_reward_episode_cap,
@@ -1788,7 +1813,11 @@ def main() -> int:
             _frozen_params = []
             if critic_only:
                 for _name, _p in current_model.named_parameters():
-                    if not _name.startswith(("value_head", "value_context_norm")):
+                    if not _name.startswith((
+                        "value_head", "value_context_norm",
+                        # daybreak Critic：特权编码器+双头同属 critic 侧参数
+                        "priv_encoder", "win_head", "short_head",
+                    )):
                         _p.requires_grad_(False)
                         _frozen_params.append(_p)
             try:
@@ -1802,6 +1831,9 @@ def main() -> int:
                     sequence_chunk_steps=args.sequence_chunk_steps,
                     config=ppo_config,
                     expected_policy_state_id=collected_policy_state_id,
+                    reference_model=(
+                        anchor_model if args.kl_reference_coefficient > 0 else None
+                    ),
                     validate=args.validate,
                 )
             finally:

@@ -258,7 +258,7 @@ def test_fused_ppo_sequence_matches_stepwise_recurrent_evaluation() -> None:
 
     with torch.no_grad():
         encoded = model.encode_observation(flat_batch)
-        fused_log_prob, fused_entropy, fused_value, fused_state = (
+        fused_log_prob, fused_entropy, fused_value, fused_state, _fused_win = (
             model.evaluate_encoded_action_sequence(
                 flat_batch,
                 encoded,
@@ -317,7 +317,7 @@ def test_fused_ppo_sequence_preserves_training_gradients(
     flat_batch = concatenate_padded_tensor_records((batch, batch))
     flat_actions = concatenate_tensor_records((actions, actions))
     encoded = fused_model.encode_observation(flat_batch)
-    fused_log_prob, fused_entropy, fused_value, _state = (
+    fused_log_prob, fused_entropy, fused_value, _state, _fused_win = (
         fused_model.evaluate_encoded_action_sequence(
             flat_batch,
             encoded,

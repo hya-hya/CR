@@ -23,6 +23,8 @@ def ppo_environment_config_v4(
     gamma_per_decision: float = 0.9997,
     shaping_beta: float = 0.05,
     margin: float = 0.0,
+    pending_busy_mask: bool = True,
+    hold_slack_ticks: int = 22,
     max_battle_ticks: int | None = None,
 ) -> EnvironmentConfigV1:
     if not math.isfinite(gamma_per_decision) or not 0.0 < gamma_per_decision < 1.0:
@@ -31,11 +33,15 @@ def ppo_environment_config_v4(
         raise ValueError("PPO shaping beta must be finite and non-negative")
     if not math.isfinite(margin) or margin < 0.0:
         raise ValueError("PPO margin must be finite and non-negative")
+    if not 0 <= hold_slack_ticks <= 560:
+        raise ValueError("PPO hold_slack_ticks must be in [0,560]")
     tau_ticks = PPO_DECISION_TICKS / -math.log(gamma_per_decision)
     kwargs = {
         "shaping_beta": float(shaping_beta),
         "shaping_tau_ticks": float(tau_ticks),
         "margin": float(margin),
+        "pending_busy_mask": bool(pending_busy_mask),
+        "hold_slack_ticks": int(hold_slack_ticks),
     }
     if max_battle_ticks is not None:
         kwargs["max_battle_ticks"] = int(max_battle_ticks)
@@ -74,6 +80,8 @@ def build_ppo_environment_v4(native: object, environment: EnvironmentConfigV1) -
         shaping_beta=environment.shaping_beta,
         shaping_tau_ticks=environment.shaping_tau_ticks,
         margin=environment.margin,
+        pending_busy_mask=environment.pending_busy_mask,
+        hold_slack_ticks=environment.hold_slack_ticks,
         include_native_digest=environment.include_native_digest,
     )
 

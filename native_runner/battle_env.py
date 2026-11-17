@@ -387,6 +387,13 @@ class BattleEnvV1:
         shaping_beta: float = 0.0,
         shaping_tau_ticks: float = 1200.0,
         margin: float = 0.0,
+        # daybreak busy 掩码：任何 pending 卡/技能在飞 → 该 owner 只许 WAIT
+        # （严格无 overlap；要 daybreak --overlap 语义请显式关掉）。
+        pending_busy_mask: bool = True,
+        # daybreak hold_slack：候选/可负担信号带 N tick 回蓝裕量
+        # （仅暴露为掩码元数据——本引擎命令即时下发，合法性仍严格按
+        # 当前 effective_elixir，宽限只进 reasons 供策略/tensorizer 用）。
+        hold_slack_ticks: int = 22,
         include_native_digest: bool = True,
     ) -> None:
         environment_config = EnvironmentConfigV1(
@@ -470,6 +477,8 @@ class BattleEnvV1:
         self.shaping_beta = float(shaping_beta)
         self.shaping_tau_ticks = float(shaping_tau_ticks)
         self.margin = float(margin)
+        self.pending_busy_mask = bool(pending_busy_mask)
+        self.hold_slack_ticks = int(hold_slack_ticks)
         self.include_native_digest = include_native_digest
 
         self.agents = list(self.possible_agents)
@@ -2004,10 +2013,18 @@ class BattleEnvV1:
         )
         hand_by_index = {int(card["handIndex"]): card for card in player.get("hand", ())}
         pending_hand_slots = {item.hand_slot for item in pending_cards}
+        # daybreak busy 掩码：有卡在飞 → 整侧只许 WAIT（严格无 overlap）；
+        # daybreak hold_slack：可负担信号带 hold_slack_ticks 回蓝裕量，
+        # 宽限信息进 masks/reasons（合法性仍严格——本引擎命令即时下发）。
+        busy = bool((pending_cards or pending_abilities) and self.pending_busy_mask)
+        slack_raw = _elixir_generated_raw(int(source.get("tick", 0)),
+                                          int(source.get("tick", 0)) + max(0, self.hold_slack_ticks))
+        slack_elixir_raw = min(100_000.0, effective_elixir_raw + slack_raw)
         slots: list[bool] = []
         masks: dict[str, Any] = {}
         reasons: dict[str, Any] = {}
         has_unaffordable = False
+        has_slack_hold = False
         for slot in range(4):
             card = hand_by_index.get(slot)
             legal = False
@@ -2015,11 +2032,17 @@ class BattleEnvV1:
                 reasons[str(slot)] = "not_in_hand"
             elif slot in pending_hand_slots:
                 reasons[str(slot)] = "pending_execution"
+            elif busy:
+                reasons[str(slot)] = "busy_pending"
             elif card.get("cardParameter") is None or card.get("cost") is None:
                 reasons[str(slot)] = "native_selection_unavailable"
             elif int(card["cost"]) * 10_000 > effective_elixir_raw:
-                reasons[str(slot)] = "insufficient_elixir"
                 has_unaffordable = True
+                if int(card["cost"]) * 10_000 <= slack_elixir_raw:
+                    has_slack_hold = True
+                    reasons[str(slot)] = "insufficient_elixir_hold"
+                else:
+                    reasons[str(slot)] = "insufficient_elixir"
             else:
                 legal = True
                 reasons[str(slot)] = "legal"
@@ -2070,6 +2093,10 @@ class BattleEnvV1:
                 if not any(any(row) for row in entry["row_major"]):
                     legal = False
                     reasons[str(slot)] = "no_legal_placement"
+                entry["hold_slack_affordable"] = bool(
+                    card.get("cost") is not None
+                    and int(card["cost"]) * 10_000 <= slack_elixir_raw
+                )
                 masks[str(slot)] = entry
             slots.append(legal)
         ability_candidates, ability_reasons = self._ability_action_candidates(owner, source, rich_context=rich_context)
@@ -2091,9 +2118,9 @@ class BattleEnvV1:
         result = ActionMaskV1(
             kinds={
                 ActionKind.WAIT.value: True,
-                ActionKind.WAIT_UNTIL_AFFORDABLE.value: has_unaffordable,
-                ActionKind.PLAY_CARD.value: any(slots),
-                ActionKind.ACTIVATE_ABILITY.value: bool(ability_candidates),
+                ActionKind.WAIT_UNTIL_AFFORDABLE.value: (not busy) and has_unaffordable,
+                ActionKind.PLAY_CARD.value: (not busy) and any(slots),
+                ActionKind.ACTIVATE_ABILITY.value: (not busy) and bool(ability_candidates),
             },
             hand_slots=tuple(slots),
             placement_masks=masks,
@@ -2107,6 +2134,8 @@ class BattleEnvV1:
                 "reserved_elixir": reserved_elixir_raw / 10_000.0,
                 "effective_elixir": effective_elixir_raw / 10_000.0,
                 "pending_action_count": (len(pending_cards) + len(pending_abilities)),
+                "busy_pending": busy,
+                "hold_slack_elixir": slack_elixir_raw / 10_000.0,
                 "territory_source": "v15 standard rules + native-probed terrain",
                 "post_tower_pockets": "conservative captured-command bounds",
                 "building_placement": ("native tile footprint + anchor lattice + live rectangles"),

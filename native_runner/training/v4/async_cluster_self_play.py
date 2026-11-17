@@ -43,6 +43,7 @@ from .remote_worker_transport import RemoteWorkerConnection, ReceivedRowPackedTe
 from .tensors import (
     ActionSequenceV4,
     ActiveEffectSetV4,
+    CardSetV4,
     GATE_ACT,
     GATE_WAIT,
     RecurrentPolicyStateV4,
@@ -842,6 +843,8 @@ def _engine_worker(
     validate_tensors: bool,
     max_decision_steps: int,
     margin: float = 0.0,
+    pending_busy_mask: bool = True,
+    hold_slack_ticks: int = 22,
     hog_deploy_reward: float = 0.0,
     hog_deploy_reward_episode_cap: float = 0.1,
     hog_deploy_opening_reward: float | None = None,
@@ -875,7 +878,8 @@ def _engine_worker(
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     environment_config = ppo_environment_config_v4(
-        gamma_per_decision=gamma_per_decision, shaping_beta=shaping_beta, margin=margin)
+        gamma_per_decision=gamma_per_decision, shaping_beta=shaping_beta, margin=margin,
+        pending_busy_mask=pending_busy_mask, hold_slack_ticks=hold_slack_ticks)
     engine = build_resident_engine_v4(
         spec.engine_index,
         environment_config=environment_config,
@@ -1293,6 +1297,18 @@ def _engine_worker(
                     step_penalty_cap=elixir_overflow_step_penalty_cap,
                 )
                 penalty = personal_penalty + unilateral_penalty
+                # daybreak OVERFLOW_PENALTY=0.002：圣水满且敌方非塔实体
+                # 在场时每个决策恒罚（静场不罚）——独立于上方的连续
+                # 浪费账，他那条是平罚则而非浪费量线性项。
+                if (
+                    enemy_present_overflow_penalty
+                    and after_elixir[owner] >= 10.0 - 1e-6
+                    and any(
+                        ent.owner == 1 - owner and ent.card_id is not None
+                        for ent in next_observations[owner].entities
+                    )
+                ):
+                    penalty += enemy_present_overflow_penalty
                 cumulative_wasted[owner] += newly_wasted
                 if after_tick <= 30 * TICKS_PER_SECOND:
                     opening_wasted[owner] += newly_wasted
@@ -1610,7 +1626,10 @@ def collect_async_cluster_wave_v4(
     validate_tensors: bool = False,
     segment_decision_steps: int,
     margin: float = 0.0,
+    pending_busy_mask: bool = True,
+    hold_slack_ticks: int = 22,
     segment_callback: Callable[[ClusterCollectionV4], str | None],
+    enemy_present_overflow_penalty: float = 0.0,
     hog_deploy_reward: float = 0.0,
     hog_deploy_reward_episode_cap: float = 0.1,
     hog_deploy_opening_reward: float | None = None,
@@ -1676,6 +1695,7 @@ def collect_async_cluster_wave_v4(
     sync_actions: list[ActionSequenceV4 | None] = []
     sync_log_probs: list[Tensor] = []
     sync_values: list[Tensor] = []
+    sync_win_values: list[Tensor] = []
     sync_rewards: list[Tensor] = []
     sync_terminated: list[Tensor] = []
     sync_truncated: list[Tensor] = []
@@ -1686,6 +1706,7 @@ def collect_async_cluster_wave_v4(
     deferred_actions: list[ActionSequenceV4] = []
     deferred_log_probs: list[Tensor] = []
     deferred_values: list[Tensor] = []
+    deferred_win_values: list[Tensor] = []
     deferred_flat_indices: list[Tensor] = []
     sync_last_transition = [-1 for _ in current_actors]
     sync_actor_steps = [0 for _ in current_actors]
@@ -1693,6 +1714,16 @@ def collect_async_cluster_wave_v4(
     sync_last_action_rows: list[tuple[ActionSequenceV4, int] | None] = [None for _ in current_actors]
     sync_boundary_next_value = torch.zeros(len(current_actors))
     sync_boundary_next_value_valid = torch.zeros(len(current_actors), dtype=torch.bool)
+    sync_boundary_next_win = torch.zeros(len(current_actors))
+    # daybreak critic 特权输入：同 match 对座 lane 的 own_cards
+    # （local_actor = match*2+owner → 对座=相邻行；末位落单给自身）。
+    _priv_pair = torch.arange(len(current_actors))
+    for _r, _a in enumerate(current_actors):
+        for _s in range(_r + 1, len(current_actors)):
+            _b = current_actors[_s]
+            if _b.engine_index == _a.engine_index and _b.local_actor == _a.local_actor + 1:
+                _priv_pair[_r], _priv_pair[_s] = _s, _r
+                break
     actor_started: set[tuple[int, int]] = set()
     segment_episode_start = {(actor.engine_index, actor.local_actor): True for actor in current_actors}
 
@@ -1753,6 +1784,7 @@ def collect_async_cluster_wave_v4(
         stored_forced_gate: Tensor,
         stored_log_prob: Tensor,
         stored_value: Tensor,
+        stored_win_value: Tensor,
     ) -> float:
         if stored_forced_gate.dtype != torch.bool or tuple(stored_forced_gate.shape) != (len(entries),):
             raise ValueError("stored forced gate mask must be bool [B]")
@@ -1766,6 +1798,7 @@ def collect_async_cluster_wave_v4(
                 sync_actions.append(None)
                 sync_log_probs.append(torch.zeros(len(current_actors)))
                 sync_values.append(torch.zeros(len(current_actors)))
+                sync_win_values.append(torch.zeros(len(current_actors)))
                 sync_rewards.append(torch.zeros(len(current_actors)))
                 sync_terminated.append(torch.zeros(len(current_actors), dtype=torch.bool))
                 sync_truncated.append(torch.zeros(len(current_actors), dtype=torch.bool))
@@ -1785,6 +1818,7 @@ def collect_async_cluster_wave_v4(
         deferred_actions.append(stored_actions)
         deferred_log_probs.append(stored_log_prob)
         deferred_values.append(stored_value)
+        deferred_win_values.append(stored_win_value)
         deferred_flat_indices.append(torch.tensor(flat_indices, dtype=torch.long))
         for row, actor in enumerate(entries):
             storage_row = current_row_by_actor[(actor.engine_index, actor.local_actor)]
@@ -1843,12 +1877,14 @@ def collect_async_cluster_wave_v4(
                 validate=validate_tensors,
             )
         values = _stored_tensor(context.value, dtype=torch.float32)
+        win_values = _stored_tensor(context.win_value, dtype=torch.float32)
         model_seconds += time.perf_counter() - model_started
         for value_row, (_source_row, actor) in enumerate(selected):
             storage_row = current_row_by_actor[(actor.engine_index, actor.local_actor)]
             transition = sync_last_transition[storage_row]
             sync_boundary_next_value[storage_row] = values[value_row]
             sync_boundary_next_value_valid[storage_row] = True
+            sync_boundary_next_win[storage_row] = win_values[value_row]
             sync_truncated[transition][storage_row] = True
 
     def finalize_segment_rollout() -> StoredRolloutV4:
@@ -1880,6 +1916,8 @@ def collect_async_cluster_wave_v4(
             log_prob_storage.index_copy_(0, flat_indices, torch.cat(deferred_log_probs))
             value_storage = torch.zeros(flat_rows)
             value_storage.index_copy_(0, flat_indices, torch.cat(deferred_values))
+            win_storage = torch.zeros(flat_rows)
+            win_storage.index_copy_(0, flat_indices, torch.cat(deferred_win_values))
             actors_per_step = len(current_actors)
             sync_observations[:] = [
                 cast(
@@ -1894,6 +1932,7 @@ def collect_async_cluster_wave_v4(
             ]
             sync_log_probs[:] = list(log_prob_storage.reshape(len(sync_valid), actors_per_step).unbind(0))
             sync_values[:] = list(value_storage.reshape(len(sync_valid), actors_per_step).unbind(0))
+            sync_win_values[:] = list(win_storage.reshape(len(sync_valid), actors_per_step).unbind(0))
             deferred_storage_finalize_seconds = time.perf_counter() - finalize_started
             storage_seconds += deferred_storage_finalize_seconds
         if not sync_observations:
@@ -1943,17 +1982,33 @@ def collect_async_cluster_wave_v4(
             final_actions.append(action)
         valid_mask = torch.stack(sync_valid)
         behavior_value = torch.stack(sync_values)
+        behavior_win_value = torch.stack(sync_win_values)
         terminated = torch.stack(sync_terminated)
         next_value = torch.zeros_like(behavior_value)
+        next_win_value = torch.zeros_like(behavior_win_value)
         if len(sync_values) > 1:
             next_value[:-1] = torch.where(
                 terminated[:-1] | ~valid_mask[1:], torch.zeros_like(behavior_value[1:]), behavior_value[1:]
+            )
+            next_win_value[:-1] = torch.where(
+                terminated[:-1] | ~valid_mask[1:],
+                torch.zeros_like(behavior_win_value[1:]), behavior_win_value[1:]
             )
         for storage_row in sync_boundary_next_value_valid.nonzero(as_tuple=False).flatten():
             row = int(storage_row)
             transition = sync_last_transition[row]
             if transition >= 0:
                 next_value[transition, row] = sync_boundary_next_value[row]
+                next_win_value[transition, row] = sync_boundary_next_win[row]
+        # critic 特权输入=对座 lane 的 own_cards（配对在收集期固化，
+        # lane 选择后依然成立；未开 critic_privileged 时不存）。
+        critic_priv = None
+        if getattr(current_model.config, "critic_privileged", False):
+            critic_priv = tuple(
+                cast(CardSetV4, observation.own_cards.index_select(_priv_pair.to(
+                    observation.own_cards.mask.device)))
+                for observation in final_observations
+            )
         # UPGO 用：terminal report.result_by_owner 反推各 lane 胜负。
         # local_actor = match*2 + owner → env_id=match、座位=owner。
         episode_win = None
@@ -1988,6 +2043,9 @@ def collect_async_cluster_wave_v4(
             behavior_log_prob=torch.stack(sync_log_probs),
             behavior_value=behavior_value,
             next_value=next_value,
+            behavior_win_value=behavior_win_value,
+            next_win_value=next_win_value,
+            critic_priv=critic_priv,
             rewards=torch.stack(sync_rewards),
             terminated=terminated,
             truncated=torch.stack(sync_truncated),
@@ -2092,6 +2150,7 @@ def collect_async_cluster_wave_v4(
         sync_actions.clear()
         sync_log_probs.clear()
         sync_values.clear()
+        sync_win_values.clear()
         sync_rewards.clear()
         sync_terminated.clear()
         sync_truncated.clear()
@@ -2102,12 +2161,14 @@ def collect_async_cluster_wave_v4(
         deferred_actions.clear()
         deferred_log_probs.clear()
         deferred_values.clear()
+        deferred_win_values.clear()
         deferred_flat_indices.clear()
         for row in range(len(current_actors)):
             sync_last_transition[row] = -1
             sync_actor_steps[row] = 0
         sync_boundary_next_value.zero_()
         sync_boundary_next_value_valid.zero_()
+        sync_boundary_next_win.zero_()
         segment_episode_start = {
             (actor.engine_index, actor.local_actor): ((actor.engine_index, actor.local_actor) not in actor_started)
             for actor in current_actors
@@ -2151,6 +2212,8 @@ def collect_async_cluster_wave_v4(
                     "gamma_per_decision": gamma_per_decision,
                     "shaping_beta": shaping_beta,
                     "margin": margin,
+                    "pending_busy_mask": pending_busy_mask,
+                    "hold_slack_ticks": hold_slack_ticks,
                     "fireball_king_activation_penalty": fireball_king_activation_penalty,
                     "hog_deploy_reward": hog_deploy_reward,
                     "hog_deploy_reward_episode_cap": hog_deploy_reward_episode_cap,
@@ -2613,6 +2676,9 @@ def collect_async_cluster_wave_v4(
                 stored_packed_observations = current_storage_packed
                 stored_log_prob = _stored_tensor(current_output.log_prob[: len(current_entries)], dtype=torch.float32)
                 stored_value = _stored_tensor(current_output.value[: len(current_entries)], dtype=torch.float32)
+                stored_win_value = _stored_tensor(
+                    current_output.win_value[: len(current_entries)], dtype=torch.float32
+                )
                 storage_seconds += store_current_iteration(
                     current_entries,
                     stored_observations,
@@ -2621,6 +2687,7 @@ def collect_async_cluster_wave_v4(
                     current_forced_gate,
                     stored_log_prob,
                     stored_value,
+                    stored_win_value,
                 )
             inference_seconds += time.perf_counter() - inference_started
             packet_count += len(frames)

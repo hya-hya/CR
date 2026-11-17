@@ -2809,6 +2809,10 @@ class EnvironmentConfigV1(ContractMixin):
     shaping_beta: float = 0.0
     shaping_tau_ticks: float = 1200.0
     margin: float = 0.0
+    # daybreak busy 掩码：有卡在飞 → 只许 WAIT（严格无 overlap）。
+    pending_busy_mask: bool = True
+    # daybreak hold_slack：可负担元数据带 N tick 回蓝裕量（默认 22t）。
+    hold_slack_ticks: int = 22
     include_native_digest: bool = True
     version: str = field(default=ENVIRONMENT_CONFIG_VERSION, init=False)
     VERSION: ClassVar[str] = ENVIRONMENT_CONFIG_VERSION
@@ -2824,6 +2828,10 @@ class EnvironmentConfigV1(ContractMixin):
             raise ContractError("reward shaping parameters are invalid")
         if not isinstance(self.margin, (int, float)) or not math.isfinite(float(self.margin)) or self.margin < 0:
             raise ContractError("reward margin must be finite and nonnegative")
+        if not isinstance(self.pending_busy_mask, bool):
+            raise ContractError("pending_busy_mask must be boolean")
+        if not isinstance(self.hold_slack_ticks, int) or self.hold_slack_ticks < 0 or self.hold_slack_ticks > 560:
+            raise ContractError("hold_slack_ticks must be in [0,560]")
         if not isinstance(self.include_native_digest, bool):
             raise ContractError("include_native_digest must be boolean")
 
