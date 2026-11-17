@@ -40,10 +40,10 @@ class LeagueEntryV4:
 
     @property
     def pfsp_weight(self) -> float:
+        # daybreak cr/matchmaking.py：weight = (1 - win_rate)^2 + 0.05
+        # ——纯按"还在赢我们"加权。
         win_rate = self.learner_win_rate
-        near_even = win_rate * (1.0 - win_rate)
-        weakness = (1.0 - win_rate) ** 2
-        return 0.05 + 0.7 * near_even + 0.3 * weakness
+        return (1.0 - win_rate) ** 2 + 0.05
 
     def to_dict(self) -> dict[str, Any]:
         return {

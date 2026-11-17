@@ -386,6 +386,7 @@ class BattleEnvV1:
         event_window_ticks: int = EVENT_WINDOW_TICKS,
         shaping_beta: float = 0.0,
         shaping_tau_ticks: float = 1200.0,
+        margin: float = 0.0,
         include_native_digest: bool = True,
     ) -> None:
         environment_config = EnvironmentConfigV1(
@@ -468,6 +469,7 @@ class BattleEnvV1:
         self.event_window_ticks = event_window_ticks
         self.shaping_beta = float(shaping_beta)
         self.shaping_tau_ticks = float(shaping_tau_ticks)
+        self.margin = float(margin)
         self.include_native_digest = include_native_digest
 
         self.agents = list(self.possible_agents)
@@ -4204,9 +4206,19 @@ class BattleEnvV1:
         for tower in towers:
             initial = self._initial_tower_hp.get(tower.entity_id, tower.max_hitpoints)
             loss = 1.0 - tower.hitpoints / max(1.0, initial)
-            weight = 3.0 if tower.tower_kind == "king" else 1.0
-            value += weight * loss * (1.0 if tower.owner != owner else -1.0)
+            # daybreak KING_WEIGHT=1.0（弃 FirstLight 的 3.0——国王塔激活是
+            # 真战术，不该三倍计潜在损）。
+            value += loss * (1.0 if tower.owner != owner else -1.0)
         return value
+
+    def _margin(self, owner: int, towers: Sequence[TowerStateV1]) -> float:
+        # daybreak cr/engine.py margin()：双方存活塔剩余血量比例之和的差 /3
+        # ∈[-1,1]——接近的惜败比 0-3 更有价值，平局不再平坦。
+        left = [0.0, 0.0]
+        for tower in towers:
+            initial = self._initial_tower_hp.get(tower.entity_id, tower.max_hitpoints)
+            left[tower.owner] += max(0.0, tower.hitpoints) / max(1.0, initial)
+        return (left[owner] - left[1 - owner]) / 3.0
 
     def _rewards(
         self, before: Sequence[TowerStateV1], after: Sequence[TowerStateV1], terminal: TerminalV1, delta_ticks: int
@@ -4220,7 +4232,8 @@ class BattleEnvV1:
             # bonus for fast 3-crowns and changes the optimal policy.
             current = 0.0 if terminal.ended else self._potential(owner, after)
             shaping = self.shaping_beta * (gamma * current - self._last_potential[owner])
-            result[owner] = float(terminal.result_by_owner[owner]) + shaping
+            margin = self.margin * self._margin(owner, after) if terminal.ended else 0.0
+            result[owner] = float(terminal.result_by_owner[owner]) + shaping + margin
             self._last_potential[owner] = current
         # Floating-point operations are made explicitly zero-sum.
         antisymmetric = (result[0] - result[1]) / 2.0

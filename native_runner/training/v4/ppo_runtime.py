@@ -19,14 +19,24 @@ PPO_DECISION_TICKS = 5
 
 
 def ppo_environment_config_v4(
-    *, gamma_per_decision: float = 0.9997, shaping_beta: float = 0.05, max_battle_ticks: int | None = None
+    *,
+    gamma_per_decision: float = 0.9997,
+    shaping_beta: float = 0.05,
+    margin: float = 0.0,
+    max_battle_ticks: int | None = None,
 ) -> EnvironmentConfigV1:
     if not math.isfinite(gamma_per_decision) or not 0.0 < gamma_per_decision < 1.0:
         raise ValueError("PPO gamma must be finite and in (0,1)")
     if not math.isfinite(shaping_beta) or shaping_beta < 0.0:
         raise ValueError("PPO shaping beta must be finite and non-negative")
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError("PPO margin must be finite and non-negative")
     tau_ticks = PPO_DECISION_TICKS / -math.log(gamma_per_decision)
-    kwargs = {"shaping_beta": float(shaping_beta), "shaping_tau_ticks": float(tau_ticks)}
+    kwargs = {
+        "shaping_beta": float(shaping_beta),
+        "shaping_tau_ticks": float(tau_ticks),
+        "margin": float(margin),
+    }
     if max_battle_ticks is not None:
         kwargs["max_battle_ticks"] = int(max_battle_ticks)
     return EnvironmentConfigV1(**kwargs)
@@ -63,6 +73,7 @@ def build_ppo_environment_v4(native: object, environment: EnvironmentConfigV1) -
         event_window_ticks=environment.event_window_ticks,
         shaping_beta=environment.shaping_beta,
         shaping_tau_ticks=environment.shaping_tau_ticks,
+        margin=environment.margin,
         include_native_digest=environment.include_native_digest,
     )
 

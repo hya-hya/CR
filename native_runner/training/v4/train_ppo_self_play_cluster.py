@@ -951,6 +951,8 @@ def main() -> int:
     parser.add_argument("--gamma", type=float, default=0.9997)
     parser.add_argument("--gae-lambda", type=float, default=0.98)
     parser.add_argument("--shaping-beta", type=float, default=0.05)
+    # daybreak margin：终局双方存活塔血量比例和差 /3 的系数（他 0.2）。
+    parser.add_argument("--margin", type=float, default=0.0)
     parser.add_argument(
         "--personal-elixir-overflow-penalty",
         dest="personal_elixir_overflow_penalty",
@@ -1212,7 +1214,8 @@ def main() -> int:
         learner_deck = None if learner_deck_id is None else decks_by_id[learner_deck_id]
     except KeyError as error:
         raise ValueError("learner deck ID is absent from the deck pool") from error
-    environment_config = ppo_environment_config_v4(gamma_per_decision=args.gamma, shaping_beta=args.shaping_beta)
+    environment_config = ppo_environment_config_v4(
+        gamma_per_decision=args.gamma, shaping_beta=args.shaping_beta, margin=args.margin)
     max_decision_steps = math.ceil(environment_config.max_battle_ticks / 5) + 4
 
     current_model = build_production_model_v4(device=device)
@@ -1583,6 +1586,7 @@ def main() -> int:
                     historical,
                     gamma_per_decision=args.gamma,
                     shaping_beta=args.shaping_beta,
+                    margin=args.margin,
                     fireball_king_activation_penalty=args.fireball_king_activation_penalty,
                     hog_deploy_reward=args.hog_deploy_reward,
                     hog_deploy_reward_episode_cap=args.hog_deploy_reward_episode_cap,

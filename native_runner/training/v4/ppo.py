@@ -44,6 +44,9 @@ class StoredRolloutV4:
     action_mix: float = 0.0
     # [B] 各 lane 终局胜负（UPGO 掩码）；None=未填充
     episode_win: Tensor | None = None
+    # [B] 各 lane 终局带符号结果 ∈[-1,1]（result_by_owner）——
+    # daybreak 双通道优势的 outcome 通道；None=未填充。
+    episode_result: Tensor | None = None
 
     @property
     def time_steps(self) -> int:
@@ -73,6 +76,11 @@ class StoredRolloutV4:
         if self.episode_win is not None:
             if self.episode_win.dtype != torch.bool or tuple(self.episode_win.shape) != (batch_size,):
                 raise ValueError("episode_win must be boolean [B]")
+        if self.episode_result is not None:
+            if not self.episode_result.is_floating_point() or tuple(self.episode_result.shape) != (batch_size,):
+                raise ValueError("episode_result must be float [B]")
+            if torch.any(self.episode_result.abs() > 1.0):
+                raise ValueError("episode_result must lie in [-1,1]")
         if self.forced_gate_mask is not None:
             _time_batch(self.forced_gate_mask, shape, "forced_gate_mask")
             if self.forced_gate_mask.dtype != torch.bool:
@@ -123,6 +131,8 @@ class StoredRolloutV4:
             initial_state=self.initial_state.index_select(indices.to(self.initial_state.hidden.device)),
             episode_win=(None if self.episode_win is None
                          else self.episode_win.index_select(0, indices.to(self.episode_win.device))),
+            episode_result=(None if self.episode_result is None
+                            else self.episode_result.index_select(0, indices.to(self.episode_result.device))),
             **{
                 name: select_time(value)
                 for name, value in ((item.name, getattr(self, item.name)) for item in fields(self))
@@ -131,18 +141,44 @@ class StoredRolloutV4:
         )
 
     def advantages_and_returns(
-        self, *, gamma: float, gae_lambda: float, upgo: float = 0.0
+        self, *, gamma: float, gae_lambda: float, outcome_gamma: float = 1.0, upgo: float = 0.0
     ) -> tuple[Tensor, Tensor]:
         self.validate()
-        advantage, returns = generalized_advantage_estimate(
-            self.rewards,
-            self.behavior_value,
-            self.next_value,
-            self.terminated,
-            self.truncated,
-            gamma=gamma,
-            gae_lambda=gae_lambda,
-        )
+        if self.episode_result is not None:
+            # daybreak critic_targets 的单头近似：优势分两条通道——
+            #  结局 r_win（仅终步 ±result）按 outcome_gamma=1.0 不计折旧
+            #  传回每步决策（纯奖励迹，基线由 shaping 通道的价值项承载）；
+            #  shaping/小项 r_short 连同 γ·V'−V 价值项仍按 PPO gamma 折。
+            #  GAE 对奖励仿射：两条 GAE 直接相加会双计价值项——故把
+            #  价值项整体挂进 shaping 通道，outcome 通道走纯回传。
+            #  outcome_gamma==gamma 时与原单通道式严格相等。
+            r_win = torch.where(
+                self.terminated,
+                self.episode_result.to(self.rewards.dtype).unsqueeze(0).expand_as(self.rewards),
+                torch.zeros_like(self.rewards),
+            )
+            r_short = self.rewards - r_win
+            zeros = torch.zeros_like(self.behavior_value)
+            a_win, _ = generalized_advantage_estimate(
+                r_win, zeros, zeros, self.terminated, self.truncated,
+                gamma=outcome_gamma, gae_lambda=gae_lambda,
+            )
+            a_short, _ = generalized_advantage_estimate(
+                r_short, self.behavior_value, self.next_value, self.terminated, self.truncated,
+                gamma=gamma, gae_lambda=gae_lambda,
+            )
+            advantage = a_win + a_short
+            returns = advantage + self.behavior_value
+        else:
+            advantage, returns = generalized_advantage_estimate(
+                self.rewards,
+                self.behavior_value,
+                self.next_value,
+                self.terminated,
+                self.truncated,
+                gamma=gamma,
+                gae_lambda=gae_lambda,
+            )
         # daybreak UPGO（AlphaStar）：只对胜局 lane 追加一步 TD 残差项
         # δ_t = r + γ·V' - V——胜出动作/推进被额外强化，败局 lane 不变。
         if upgo and self.episode_win is not None:
@@ -164,6 +200,9 @@ class PPOConfigV4:
     max_grad_norm: float | None = 1.0
     target_kl: float | None = None
     upgo: float = 0.0
+    # daybreak 双通道优势的 outcome 折旧（他恒 1.0——结局不计折旧
+    # 回传每步决策；shaping 通道仍按 gamma 折）。
+    outcome_gamma: float = 1.0
 
     def __post_init__(self) -> None:
         bounded = ((self.gamma, "gamma"), (self.gae_lambda, "gae_lambda"))
@@ -180,3 +219,5 @@ class PPOConfigV4:
             raise ValueError("PPO loss coefficients must be non-negative")
         if self.target_kl is not None and (not math.isfinite(self.target_kl) or self.target_kl <= 0.0):
             raise ValueError("PPO target_kl must be positive or None")
+        if not math.isfinite(self.outcome_gamma) or not 0.0 <= self.outcome_gamma <= 1.0:
+            raise ValueError("PPO outcome_gamma must be in [0,1]")

@@ -2808,6 +2808,7 @@ class EnvironmentConfigV1(ContractMixin):
     event_window_ticks: int = 900
     shaping_beta: float = 0.0
     shaping_tau_ticks: float = 1200.0
+    margin: float = 0.0
     include_native_digest: bool = True
     version: str = field(default=ENVIRONMENT_CONFIG_VERSION, init=False)
     VERSION: ClassVar[str] = ENVIRONMENT_CONFIG_VERSION
@@ -2821,6 +2822,8 @@ class EnvironmentConfigV1(ContractMixin):
             raise ContractError("event limits must be positive")
         if self.shaping_beta < 0 or self.shaping_tau_ticks <= 0:
             raise ContractError("reward shaping parameters are invalid")
+        if not isinstance(self.margin, (int, float)) or not math.isfinite(float(self.margin)) or self.margin < 0:
+            raise ContractError("reward margin must be finite and nonnegative")
         if not isinstance(self.include_native_digest, bool):
             raise ContractError("include_native_digest must be boolean")
 

@@ -841,6 +841,7 @@ def _engine_worker(
     policy_state_id: str,
     validate_tensors: bool,
     max_decision_steps: int,
+    margin: float = 0.0,
     hog_deploy_reward: float = 0.0,
     hog_deploy_reward_episode_cap: float = 0.1,
     hog_deploy_opening_reward: float | None = None,
@@ -873,7 +874,8 @@ def _engine_worker(
     os.sched_setaffinity(0, set(worker_cpus))
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    environment_config = ppo_environment_config_v4(gamma_per_decision=gamma_per_decision, shaping_beta=shaping_beta)
+    environment_config = ppo_environment_config_v4(
+        gamma_per_decision=gamma_per_decision, shaping_beta=shaping_beta, margin=margin)
     engine = build_resident_engine_v4(
         spec.engine_index,
         environment_config=environment_config,
@@ -1607,6 +1609,7 @@ def collect_async_cluster_wave_v4(
     max_decision_steps: int,
     validate_tensors: bool = False,
     segment_decision_steps: int,
+    margin: float = 0.0,
     segment_callback: Callable[[ClusterCollectionV4], str | None],
     hog_deploy_reward: float = 0.0,
     hog_deploy_reward_episode_cap: float = 0.1,
@@ -1954,6 +1957,7 @@ def collect_async_cluster_wave_v4(
         # UPGO 用：terminal report.result_by_owner 反推各 lane 胜负。
         # local_actor = match*2 + owner → env_id=match、座位=owner。
         episode_win = None
+        episode_result = None
         if reports:
             _by_env = {}
             for _r in reports:
@@ -1967,12 +1971,14 @@ def collect_async_cluster_wave_v4(
                     tuple(float(v) for v in _res)
             if _by_env:
                 episode_win = torch.zeros(len(current_actors), dtype=torch.bool)
+                episode_result = torch.zeros(len(current_actors), dtype=torch.float32)
                 for _row, _actor in enumerate(current_actors):
                     _res = _by_env.get(
                         (_actor.engine_index, _actor.local_actor // 2))
-                    if _res is not None and \
-                            _res[_actor.local_actor % 2] > 0:
-                        episode_win[_row] = True
+                    if _res is not None:
+                        _outcome = float(_res[_actor.local_actor % 2])
+                        episode_result[_row] = _outcome
+                        episode_win[_row] = _outcome > 0
         rollout = StoredRolloutV4(
             observations=tuple(final_observations),
             actions=tuple(final_actions),
@@ -1991,6 +1997,7 @@ def collect_async_cluster_wave_v4(
             continue_temperature=current_model.ppo_continue_temperature,
             action_mix=current_model.ppo_action_mix,
             episode_win=episode_win,
+            episode_result=episode_result,
             policy_state_id=policy_state_id,
         )
         active_lanes = valid_mask.any(dim=0).nonzero(as_tuple=False).flatten()
@@ -2143,6 +2150,7 @@ def collect_async_cluster_wave_v4(
                     "assignments": by_engine[spec.engine_index],
                     "gamma_per_decision": gamma_per_decision,
                     "shaping_beta": shaping_beta,
+                    "margin": margin,
                     "fireball_king_activation_penalty": fireball_king_activation_penalty,
                     "hog_deploy_reward": hog_deploy_reward,
                     "hog_deploy_reward_episode_cap": hog_deploy_reward_episode_cap,

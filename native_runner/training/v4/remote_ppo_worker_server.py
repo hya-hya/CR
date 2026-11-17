@@ -70,6 +70,7 @@ def _run_worker(connection: RemoteWorkerConnection, request: Mapping[str, object
         str(request["policy_state_id"]),
         bool(request["validate_tensors"]),
         int(request["max_decision_steps"]),
+        float(request.get("margin", 0.0)),
         float(request.get("hog_deploy_reward", 0.0)),
         float(request.get("hog_deploy_reward_episode_cap", 0.1)),
         None if opening_reward is None else float(opening_reward),

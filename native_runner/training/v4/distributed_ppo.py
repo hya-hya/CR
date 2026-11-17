@@ -230,7 +230,8 @@ def distributed_ppo_update_v4(
     rank, world_size = _world()
     device = next(model.parameters()).device
     advantages, returns = rollout.advantages_and_returns(
-        gamma=actual.gamma, gae_lambda=actual.gae_lambda, upgo=actual.upgo
+        gamma=actual.gamma, gae_lambda=actual.gae_lambda,
+        outcome_gamma=actual.outcome_gamma, upgo=actual.upgo,
     )
     rollout_statistics = _global_rollout_statistics(rollout, advantages, returns, device=device)
     advantages = _global_normalize_advantages(advantages, rollout.valid_mask, device=device)
