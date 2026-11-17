@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import gc
+import itertools
 import json
 import math
 import os
@@ -35,11 +36,13 @@ from .matchmaking import (
     MATCH_LEARNER_FOCUS,
     MATCH_LEARNER_HARD,
     MATCH_LEARNER_WEIGHTED,
+    POLICY_EVAL,
     POLICY_HISTORY,
     POLICY_IL,
     DeckMatchmakerV4,
     FixedLearnerOpponentDeckSamplerV4,
     MatchmakerConfigV4,
+    ScheduledMatchupV4,
 )
 from .model import UniversalCardPolicyV4
 from .ppo import PPOConfigV4, StoredRolloutV4
@@ -956,6 +959,9 @@ def main() -> int:
     parser.add_argument("--updates", type=int, default=2)
     parser.add_argument("--rollout-segment-seconds", type=int, default=40)
     parser.add_argument("--snapshot-every", type=int, default=8)
+    parser.add_argument(
+        "--eval-frac", type=float, default=0.25,
+        help="daybreak loop.py 评估通道：每波 collection 中用于冻结模型评估赛的槽位比例")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--gamma", type=float, default=0.9997)
     parser.add_argument("--gae-lambda", type=float, default=0.98)
@@ -1235,6 +1241,9 @@ def main() -> int:
     metrics_path = args.output_dir / "metrics.jsonl"
     matches_path = args.output_dir / "matches.jsonl"
     league_path = args.output_dir / "league.json"
+    eval_path = args.output_dir / "eval.json"
+    evals_path = args.output_dir / "evals.jsonl"
+    rollback_path = args.output_dir / "rollback.json"
 
     manifest = DeckPoolManifestV4.load(args.deck_pool)
     if len(manifest.decks) != 7_695 or len(manifest.focus_decks) != 20:
@@ -1477,6 +1486,8 @@ def main() -> int:
                 raise ValueError("resume checkpoint IL anchor changed")
             league_rng.setstate(resume_extra["league_rng_state"])
     history_cache: dict[str, UniversalCardPolicyV4] = {}
+    eval_cache: dict[str, UniversalCardPolicyV4] = {}
+    rollback_seen: str | None = None
 
     async_engine_specs = tuple(
         AsyncResidentEngineSpecV4(
@@ -1567,6 +1578,60 @@ def main() -> int:
         kl_reference_coefficient=args.kl_reference_coefficient,
     )
 
+    def pending_eval_matches() -> list[Mapping[str, object]]:
+        """daybreak loop.py 的 eval.json/evals.jsonl 通道：返回仍缺局数的评估赛。"""
+        if not eval_path.exists():
+            return []
+        try:
+            spec = json.loads(eval_path.read_text())
+        except ValueError:
+            return []
+        done: dict[str, int] = {}
+        if evals_path.exists():
+            for line in evals_path.read_text().splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                done[str(row["eval"])] = done.get(str(row["eval"]), 0) + 1
+        out = []
+        for match in spec.get("matches", ()):
+            remaining = int(match["games"]) - done.get(str(match["id"]), 0)
+            if remaining > 0:
+                out.append(dict(match, games=remaining))
+        return out
+
+    eval_sequence = itertools.count(900_000_000, 8)
+
+    def eval_assignments(count: int, seed: int) -> list[ClusterMatchAssignmentV4]:
+        """按 eval.json 缺口构造 frozen-A vs frozen-B 对局（deck 用 learner 镜像）。"""
+        if learner_deck is None:
+            return []
+        pending = pending_eval_matches()
+        out: list[ClusterMatchAssignmentV4] = []
+        index = 0
+        while len(out) < count and index < len(pending):
+            match = pending[index % len(pending)]
+            index += 1
+            a, b = match["a"], match["b"]
+            out.append(
+                ClusterMatchAssignmentV4(
+                    ScheduledMatchupV4(
+                        sequence=next(eval_sequence),
+                        category="tail-tail",
+                        policy_matchup=POLICY_EVAL,
+                        deck0=learner_deck,
+                        deck1=learner_deck,
+                        current_owners=(),
+                        battle_level=16,
+                        seed=seed + len(out) + 1,
+                        eval_id=str(match["id"]),
+                        eval_models=((str(a[0]), str(a[1])), (str(b[0]), str(b[1]))),
+                    )
+                )
+            )
+        return out
+
     def prepare_collection(
         policy_state_id: str,
     ) -> tuple[tuple[ClusterMatchAssignmentV4, ...], dict[str, UniversalCardPolicyV4], str]:
@@ -1585,6 +1650,14 @@ def main() -> int:
                 learner_deck=learner_deck,
                 learner_opponent_sampler=learner_opponent_sampler,
             )
+            # daybreak eval-frac 等价：冻结模型评估赛占用 collection 槽位。
+            eval_seed = int(uuid.uuid4().hex[:8], 16)
+            for rank_index in range(len(schedule)):
+                local_row = list(schedule[rank_index])
+                eval_slots = max(1, int(len(local_row) * args.eval_frac))
+                for slot, eval_row in enumerate(eval_assignments(eval_slots, eval_seed)):
+                    local_row[slot] = eval_row
+                schedule[rank_index] = tuple(local_row)
         else:
             schedule = None
         schedule = _broadcast_object(schedule)
@@ -1601,6 +1674,28 @@ def main() -> int:
                 action_temperature=args.frozen_action_temperature,
                 rollout_sampling=not args.frozen_argmax,
             )
+            # 冻结评估赛模型（eval:{name} 键）与历史对手共用缓存目录。
+            required_eval = {
+                name
+                for assignment in local
+                if assignment.matchup.eval_models
+                for name, _path in assignment.matchup.eval_models
+            }
+            for key in tuple(eval_cache):
+                if key not in required_eval:
+                    del eval_cache[key]
+            for assignment in local:
+                if not assignment.matchup.eval_models:
+                    continue
+                for name, path in assignment.matchup.eval_models:
+                    if name not in eval_cache:
+                        eval_cache[name], _payload = _load_frozen_model(
+                            Path(path), device=actor_device,
+                            gate_temperature=args.gate_temperature_start,
+                            action_temperature=args.frozen_action_temperature,
+                            rollout_sampling=not args.frozen_argmax,
+                        )
+                    historical[f"eval:{name}"] = eval_cache[name]
         finally:
             _set_rank_rng_state(rng_state, device=device)
         return local, historical, str(policy_state_id)
@@ -1710,6 +1805,22 @@ def main() -> int:
         for update_step in range(initial_update_step + 1, args.updates + 1):
             dist.barrier()
             cycle_started = time.perf_counter()
+            # daybreak loop.py rollback：控制器写 rollback.json 后 learner 回到冠军 checkpoint。
+            if rollback_path.exists():
+                try:
+                    rollback_spec = json.loads(rollback_path.read_text())
+                except ValueError:
+                    rollback_spec = None
+                if rollback_spec and rollback_spec.get("id") != rollback_seen:
+                    rollback_model, rollback_payload = _load_frozen_model(
+                        Path(str(rollback_spec["path"])), device=actor_device,
+                        gate_temperature=args.gate_temperature_start,
+                        action_temperature=args.frozen_action_temperature,
+                        rollout_sampling=not args.frozen_argmax,
+                    )
+                    current_model.load_state_dict(rollback_model.state_dict())
+                    rollback_seen = str(rollback_spec["id"])
+                    print(f"[loop-rollback] learner restored from {rollback_spec['path']}", flush=True)
             if segment_assignments is None or segment_history_models is None:
                 raise RuntimeError("segmented collector metadata is incomplete")
             collected = next_segment_collection()
@@ -1756,6 +1867,11 @@ def main() -> int:
                     }
                 )
                 if collection_ok:
+                    for report in reports:
+                        eval_id = report.get("eval_id")
+                        if eval_id is not None:
+                            # daybreak evals.jsonl：{eval: match_id, score: A 方结果}
+                            _json_log(evals_path, {"eval": eval_id, "score": float(report["result"][0])})
                     for report in reports:
                         checkpoint_id = report["opponent_checkpoint_id"]
                         if checkpoint_id is not None:

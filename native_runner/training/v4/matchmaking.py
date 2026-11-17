@@ -22,6 +22,7 @@ MATCH_LEARNER_HARD = "learner-opponent-hard"
 POLICY_CURRENT = "current-current"
 POLICY_IL = "current-il"
 POLICY_HISTORY = "current-history"
+POLICY_EVAL = "frozen-eval"
 BATTLE_LEVELS = (11, 16)
 
 MatchCategoryV4 = Literal[
@@ -368,10 +369,20 @@ class ScheduledMatchupV4:
     current_owners: tuple[int, ...]
     battle_level: int
     seed: int
+    eval_id: str | None = None
+    eval_models: tuple[tuple[str, str], tuple[str, str]] | None = None
 
     def __post_init__(self) -> None:
         if self.sequence <= 0 or self.seed <= 0:
             raise ValueError("scheduled matchup sequence and seed must be positive")
+        if self.policy_matchup == POLICY_EVAL:
+            if self.current_owners != () or self.eval_models is None or self.eval_id is None:
+                raise ValueError("frozen-eval matchup needs no current owners and two frozen models")
+            if len({m[0] for m in self.eval_models}) != 2:
+                raise ValueError("frozen-eval matchup model names must differ")
+            return
+        if self.eval_id is not None or self.eval_models is not None:
+            raise ValueError("eval metadata only allowed on frozen-eval matchups")
         if not self.current_owners or any(owner not in (0, 1) for owner in self.current_owners):
             raise ValueError("scheduled matchup has invalid current-policy owners")
         if len(set(self.current_owners)) != len(self.current_owners):

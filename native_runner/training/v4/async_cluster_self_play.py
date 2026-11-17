@@ -225,6 +225,11 @@ def _frozen_opponent_opening_force_owner_v4(
         raise ValueError("frozen-opponent opening timeout must be positive")
     if current_owners == (0, 1):
         return None
+    if not current_owners:
+        # frozen-eval 双方皆冻结——任一方超时可由 owner0 打破等待死锁。
+        if tick < after_seconds * TICKS_PER_SECOND or any(active_actions):
+            return None
+        return 0
     if len(current_owners) != 1 or current_owners[0] not in (0, 1):
         raise ValueError("frozen-opponent opening force needs one current owner")
     opponent_owner = 1 - current_owners[0]

@@ -15,7 +15,7 @@ from ...resident_batch_vector import ResidentBatchCoordinatorV1, ResidentBatchNa
 from .expert import POLICY_DECISION_TICKS
 from .factory import build_episode_tensorizers_v4
 from .league import LeagueEntryV4
-from .matchmaking import POLICY_HISTORY, POLICY_IL, ScheduledMatchupV4
+from .matchmaking import POLICY_EVAL, POLICY_HISTORY, POLICY_IL, ScheduledMatchupV4
 from .ppo import StoredRolloutV4
 from .ppo_runtime import build_ppo_environment_v4, episode_for_matchup_v4
 from .tensors import TensorRecordV4, tensor_padding_value
@@ -319,6 +319,9 @@ def _reset_engine(
 
 
 def _model_key(assignment: ClusterMatchAssignmentV4, owner: int) -> str:
+    if assignment.matchup.policy_matchup == POLICY_EVAL:
+        assert assignment.matchup.eval_models is not None
+        return f"eval:{assignment.matchup.eval_models[owner][0]}"
     if owner in assignment.matchup.current_owners:
         return "current"
     if assignment.matchup.policy_matchup == POLICY_IL:
@@ -338,6 +341,7 @@ def _terminal_report(runtime: _MatchRuntimeV4) -> dict[str, object]:
         "sequence": matchup.sequence,
         "category": matchup.category,
         "policy_matchup": matchup.policy_matchup,
+        "eval_id": matchup.eval_id,
         "deck0_id": matchup.deck0.deck_id,
         "deck1_id": matchup.deck1.deck_id,
         "battle_level": matchup.battle_level,
