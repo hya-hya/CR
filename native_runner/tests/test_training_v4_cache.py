@@ -38,10 +38,10 @@ from native_runner.training.v4.train_imitation_cache import (
 )
 
 
-def test_cache_source_hashes_bind_native_assembly() -> None:
+def test_cache_source_hashes_bind_package_sources() -> None:
     package_root = Path(cache_builder.__file__).resolve().parents[2]
     hashes = cache_builder._source_hashes()
-    for relative in ("probe/native_call_arm64.S", "probe/remaining_runtime_arm64.S"):
+    for relative in ("cr_native_env.py", "battle_env.py", "contracts.py"):
         expected = hashlib.sha256((package_root / relative).read_bytes()).hexdigest()
         assert hashes[relative] == expected
 

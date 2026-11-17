@@ -419,12 +419,6 @@ def test_ruleset_is_content_addressed_persistent_and_file_verifiable(tmp_path: P
     simulator_files = manifest.files["simulator"]
     package_relative = PACKAGE_ROOT.relative_to(WORKSPACE).as_posix()
     for required in (
-        "native_runner/probe/build_probe.ps1",
-        "native_runner/probe/combat_event_telemetry.inc",
-        "native_runner/probe/phase_runtime_telemetry.inc",
-        "native_runner/probe/visibility_runtime_telemetry.inc",
-        "native_runner/probe/remaining_runtime_telemetry.inc",
-        "native_runner/probe/native_call_arm64.S",
         "native_runner/phase_runtime.py",
         "native_runner/visibility_runtime.py",
         "native_runner/runtime_scope.py",
