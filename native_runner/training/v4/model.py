@@ -818,8 +818,28 @@ class UniversalCardPolicyV4(nn.Module):
         *,
         episode_start: Tensor | None = None,
         validate: bool = True,
+        gate_temperature: float | None = None,
+        action_temperature: float | None = None,
+        continue_temperature: float | None = None,
     ) -> PolicyOutputV4:
         context = self.forward(batch, state, episode_start=episode_start, validate=validate)
+        if gate_temperature is not None or action_temperature is not None or continue_temperature is not None:
+            return self._decode(
+                batch,
+                context,
+                sample=self.ppo_rollout_sampling,
+                forced_actions=None,
+                gate_temperature=(
+                    self.ppo_gate_temperature if gate_temperature is None else gate_temperature
+                ),
+                action_temperature=(
+                    self.ppo_action_temperature if action_temperature is None else action_temperature
+                ),
+                continue_temperature=(
+                    self.ppo_continue_temperature if continue_temperature is None else continue_temperature
+                ),
+                validate=validate,
+            )
         return self._select_action(batch, context, sample=self.ppo_rollout_sampling, validate=validate)
 
     def sample_after_preselected_act(

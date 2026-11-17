@@ -241,6 +241,10 @@ class PolicySessionV4:
         self.tensorizer = tensorizer
         self.device = torch.device(device)
         self.sample = bool(sample)
+        # daybreak 部署温度：(gate, action, continue)。设置后采样路径用
+        # 这组温度而非 checkpoint 里的 PPO rollout 温度——gate（何时出）
+        # 保持 1.0 全采样，action（卡+选点）压到 0.05-0.25 近贪心。
+        self.deploy_temperatures: tuple[float, float, float] | None = None
         self.validate_tensors = bool(validate_tensors)
         self.state = None
         self._episode_started = False
@@ -300,8 +304,13 @@ class PolicySessionV4:
                 context = self.model.forward(model_batch, self.state, episode_start=episode_start, validate=self.validate_tensors)
                 output = self.model.act_after_preselected_act(model_batch, context, validate=self.validate_tensors)
             elif self.sample:
+                dt = self.deploy_temperatures
                 output = self.model.sample_for_ppo_rollout(
-                    model_batch, self.state, episode_start=episode_start, validate=self.validate_tensors
+                    model_batch, self.state, episode_start=episode_start,
+                    validate=self.validate_tensors,
+                    gate_temperature=dt[0] if dt else None,
+                    action_temperature=dt[1] if dt else None,
+                    continue_temperature=dt[2] if dt else None,
                 )
             else:
                 output = self.model.act(
