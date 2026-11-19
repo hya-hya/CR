@@ -290,6 +290,57 @@ def build_all(csv_dir: Path, workspace: Path, out_dir: Path) -> dict:
         json.dumps({"cards": cdb, "source": "intl_apk_csv_logic_16.635.10"},
                    ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
+    # ---- model_catalogs（intl 词表；frozen-baseline 152→122 校验旁路）----
+    from native_runner.resource_compiler.catalog import (
+        AbilityCatalogV1, CardCatalogV1, EntityArchetypeCatalogV1,
+        normal_mode_card_specs)
+    from native_runner.resource_compiler.mechanics import (
+        EffectSemanticCatalogV1, MechanicProfileCatalogV1)
+    from native_runner.resource_compiler.card_features import (
+        build_card_feature_rows)
+    from native_runner.resource_compiler.__main__ import normalize
+    from native_runner.contracts import content_hash
+
+    FB = dict(require_frozen_baseline=False)
+    scoped = normal_mode_card_specs(cards.by_id, **FB)
+    card_catalog = CardCatalogV1.from_card_spec_catalog(
+        cards, static_logic=logic, **FB)
+    abilities = AbilityCatalogV1.from_card_spec_catalog(cards, **FB)
+    entities = EntityArchetypeCatalogV1.from_card_specs(
+        scoped, static_logic=logic, projectile_catalog=projectiles)
+    semantic_effects = EffectSemanticCatalogV1.from_native_catalog(
+        scoped, static_logic=logic, native_effect_catalog=effects)
+    mechanics = MechanicProfileCatalogV1.from_sources(
+        scoped, card_catalog=card_catalog, ability_catalog=abilities,
+        entity_archetype_catalog=entities, effect_catalog=semantic_effects,
+        static_logic=logic, native_effect_catalog=effects,
+        projectile_catalog=projectiles)
+    catalogs = dict(card_catalog=card_catalog, ability_catalog=abilities,
+                    entity_archetype_catalog=entities,
+                    effect_catalog=semantic_effects,
+                    mechanic_profile_catalog=mechanics)
+    model = {
+        "schema": "competitive-model-catalogs.v1",
+        "source_release": cards.source_release,
+        "card_spec_hashes": {str(k): content_hash(v.to_dict())
+                             for k, v in scoped.items()},
+        "ability_spec_hashes": {
+            v.ability_id: content_hash(v.to_dict())
+            for v in cards.abilities
+            if v.ability_id in abilities.ability_ids},
+        "card_feature_rows": normalize(build_card_feature_rows(
+            scoped, static_logic=logic, ability_specs=cards.abilities)),
+        "catalogs": {k: normalize(v) for k, v in catalogs.items()},
+        "catalog_ids": {k: v.catalog_id for k, v in catalogs.items()},
+        "description": "intl 16.635.10 vocab——frozen-baseline 152→122 "
+                       "分区校验旁路（require_frozen_baseline=False），"
+                       "词表=NotVisible/NotInUse 过滤后的 intl 全量。",
+    }
+    raw = (json.dumps(model, ensure_ascii=False, indent=2) + "\n").encode()
+    (out_dir / "model_catalogs.json").write_bytes(raw)
+    print(f"model_catalogs: scoped={len(scoped)} cards, "
+          f"vocab={card_catalog.vocab_size}", flush=True)
+
     manifest = {
         "source": str(csv_dir),
         "cards": len(specs),
