@@ -28,7 +28,7 @@ from native_runner.contracts import (
     ActionV1,
     ObservationTier,
 )
-from native_runner.cr_native_env import FIRST_PLAYABLE_TICK, HandAction
+from native_runner.native_types import FIRST_PLAYABLE_TICK, HandAction
 from native_runner.match_factory import MatchConfig
 from native_runner.semantic_subset import SEMANTIC_BASELINE_DECK
 from native_runner.timeline import load_game_mode_timeline

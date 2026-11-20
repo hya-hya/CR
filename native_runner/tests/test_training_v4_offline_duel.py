@@ -32,7 +32,7 @@ def test_duel_infers_both_owners_and_consumes_force_request(monkeypatch, tmp_pat
 
     class Environment:
         def reset(self, *, match_config, options):
-            assert options["render_mode"] == "native-render"
+            assert options["render_mode"] == "headless"
             return observations, {}
 
         def step(self, commands, *, record_trace):
@@ -61,7 +61,6 @@ def test_duel_infers_both_owners_and_consumes_force_request(monkeypatch, tmp_pat
 
         return SimpleNamespace(start_episode=lambda *_args, **_kwargs: None, end_episode=lambda: None, decide=decide)
 
-    monkeypatch.setattr(offline_duel, "NativeClashEnv", lambda *_args, **_kwargs: Native())
     monkeypatch.setattr(offline_duel, "BattleEnvV1", lambda **_kwargs: Environment())
     monkeypatch.setattr(
         offline_duel,
@@ -79,7 +78,9 @@ def test_duel_infers_both_owners_and_consumes_force_request(monkeypatch, tmp_pat
     monkeypatch.setattr(offline_duel, "build_policy_session_v4", session)
     (tmp_path / "force-1").touch()
 
-    result = offline_duel.run_ai_duel(("top.pt", "bottom.pt"), MatchConfig(), artifact_dir=tmp_path)
+    result = offline_duel.run_ai_duel(
+        ("top.pt", "bottom.pt"), MatchConfig(), artifact_dir=tmp_path, native=Native()
+    )
 
     assert calls == [(0, False), (1, True)]
     assert result["forced_plays"] == [0, 1]

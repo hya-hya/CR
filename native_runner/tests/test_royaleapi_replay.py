@@ -8,7 +8,7 @@ import pytest
 
 import native_runner.royaleapi_replay as royaleapi_replay
 from native_runner.contracts import ActionKind
-from native_runner.cr_native_env import RunnerError
+from native_runner.native_types import RunnerError
 from native_runner.royaleapi_replay import (
     CLASSIC_CHALLENGE_ARENA_ID,
     CLASSIC_CHALLENGE_GAME_MODE_ID,

@@ -9,7 +9,7 @@ import torch
 
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
-from ...cr_native_env import DEFAULT_HOST, DEFAULT_PORT, NativeClashEnv
+from ...native_types import DEFAULT_HOST, DEFAULT_PORT
 from ...match_factory import MatchConfig
 from ...rich_telemetry_adapter import RuntimeEffectCatalog
 from .expert import FIRST_POLICY_DECISION_TICK, POLICY_DECISION_TICKS
@@ -29,6 +29,7 @@ def evaluate(
     ruleset_id=None,
     device="cpu",
     sample=False,
+    native=None,
 ):
     if games < 1:
         raise ValueError("games must be positive")
@@ -36,7 +37,9 @@ def evaluate(
     output.mkdir(parents=True, exist_ok=True)
     policies = [load_policy_v4(path, device=device) for path in (checkpoint_a, checkpoint_b)]
     bundle = production_semantic_bundle()
-    native = NativeClashEnv(host, port, timeout=30.0)
+    # native=CrxEnv：离线训练场 headless libg.so 直驱（socket 协议层已退役）。
+    if native is None:
+        raise RuntimeError("evaluate 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
     native.public_card_play_events_from_combat_ring = True
     environment = BattleEnvV1(
         native=native,

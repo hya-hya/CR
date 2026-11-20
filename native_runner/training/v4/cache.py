@@ -18,7 +18,7 @@ from .imitation import ILSequenceV4, IL_TIME_FIELDS, collate_il_sequences
 from .tensors import ActionSequenceV4, TARGET_GRID, TensorRecordV4, UniversalSemanticBatchV4, concatenate_tensor_records
 
 if TYPE_CHECKING:
-    from .producer import ReplayProductionResultV4
+    ReplayProductionResultV4 = object
 
 
 IL_CACHE_SHARD_SCHEMA = "v4-il-model-input-cache-shard.v1"

@@ -27,7 +27,7 @@ from native_runner.contracts import (
     ThresholdRelocationPhase,
     VisibilityPhase,
 )
-from native_runner.cr_native_env import AbilityAction, HandAction, RunnerError
+from native_runner.native_types import AbilityAction, HandAction, RunnerError
 from native_runner.effect_catalog import build_effect_catalog
 from native_runner.match_factory import MatchConfig
 from native_runner.phase_runtime import DamageRampIdentity

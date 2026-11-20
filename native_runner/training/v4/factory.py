@@ -12,11 +12,9 @@ from ...card_specs import CardSpecCatalog, build_card_catalog
 from ...card_logic import build_static_card_logic_catalog
 from ...competitive_data import competitive_data_initialization
 from ...battle_env import BattleEnvV1
-from ...cr_native_env import DEFAULT_HOST, DEFAULT_PORT, ResidentNativeClashEnv
 from ...contracts import AbilitySpecV1, CardSpecV1, EpisodeConfigV1, content_hash
 from ...effect_catalog import NativeEffectCatalogV1, build_effect_catalog
 from ...projectile_catalog import build_projectile_catalog
-from ...resident_batch_vector import ResidentBatchCoordinatorV1, ResidentBatchNativeProxyV1
 from ...semantic_subset import SemanticSupportedSubsetV1, build_semantic_supported_subset
 from ..card_features import HERO_FORM_TO_BASE_CARD
 from ..tracking import DeterministicPublicTracker
@@ -236,54 +234,3 @@ def build_collected_replay_environment_v4(
         shaping_tau_ticks=source.shaping_tau_ticks,
         include_native_digest=source.include_native_digest,
     )
-
-
-def build_resident_training_proxies_v4(
-    env_ids: Sequence[int],
-    *,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-    timeout: float = 30.0,
-    capture_mode: str = "json",
-) -> tuple[tuple[ResidentBatchNativeProxyV1, ...], ResidentBatchCoordinatorV1]:
-    """Build one shared native coordinator for configurable resident slots."""
-
-    normalized = tuple(int(env_id) for env_id in env_ids)
-    if not normalized or len(set(normalized)) != len(normalized):
-        raise ValueError("resident training env IDs must be non-empty and unique")
-    if capture_mode not in {"zlib-json", "compact", "json"}:
-        raise ValueError("capture_mode must be zlib-json, compact, or json")
-    natives = tuple(ResidentNativeClashEnv(env_id, host, port, timeout=timeout) for env_id in normalized)
-    coordinator = ResidentBatchCoordinatorV1(
-        natives,
-        timeout=timeout,
-        training_capture=capture_mode == "compact",
-        compressed_json=capture_mode in {"compact", "zlib-json"},
-        # BattleEnv still performs its typed fail-closed binding.  Avoid only
-        # the duplicate transport-layer JSON validation in the hot loop.
-        validate_json_capture=False,
-    )
-    return (tuple(ResidentBatchNativeProxyV1(native, coordinator) for native in natives), coordinator)
-
-
-def build_resident_collected_replay_batch_v4(
-    prepared_replays: Sequence[PreparedCollectedReplay],
-    *,
-    env_ids: Sequence[int],
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-    timeout: float = 30.0,
-    capture_mode: str = "json",
-) -> tuple[tuple[BattleEnvV1, ...], ResidentBatchCoordinatorV1]:
-    """Build replay environments sharing one configurable-slot engine path."""
-
-    if not prepared_replays or len(prepared_replays) != len(env_ids):
-        raise ValueError("prepared replays and env IDs must be non-empty and aligned")
-    proxies, coordinator = build_resident_training_proxies_v4(
-        env_ids, host=host, port=port, timeout=timeout, capture_mode=capture_mode
-    )
-    environments = tuple(
-        build_collected_replay_environment_v4(prepared, native=proxy)
-        for prepared, proxy in zip(prepared_replays, proxies, strict=True)
-    )
-    return environments, coordinator

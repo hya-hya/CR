@@ -11,7 +11,7 @@ import torch
 
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
-from ...cr_native_env import DEFAULT_HOST, DEFAULT_PORT, NATIVE_RENDER_SPEEDS, NativeClashEnv, RunnerError
+from ...native_types import DEFAULT_HOST, DEFAULT_PORT, NATIVE_RENDER_SPEEDS, RunnerError
 from ...match_factory import MatchConfig
 from ...rich_telemetry_adapter import RuntimeEffectCatalog
 from .expert import FIRST_POLICY_DECISION_TICK, POLICY_DECISION_TICKS
@@ -29,9 +29,12 @@ def run_ai_duel(
     device: str = "cpu",
     speed: float = 1.0,
     artifact_dir: Path,
+    native=None,
 ) -> dict:
     if speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("unsupported native render speed")
+    if native is None:
+        raise RuntimeError("offline duel 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     first = load_policy_v4(checkpoints[0], device=device)
     second = (
@@ -45,7 +48,6 @@ def run_ai_duel(
         (artifact_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
         return result
     bundle = production_semantic_bundle()
-    native = NativeClashEnv(host, port, timeout=30.0)
     native.public_card_play_events_from_combat_ring = True
     environment = BattleEnvV1(
         native=native,
@@ -63,8 +65,7 @@ def run_ai_duel(
         observations, _info = environment.reset(
             match_config=match,
             options={
-                "render_mode": "native-render",
-                "pause_native_render": True,
+                "render_mode": "headless",
                 "allow_initial_remaining_runtime_rejections": True,
                 "decision_ticks": POLICY_DECISION_TICKS,
                 "event_driven_decisions": False,

@@ -610,7 +610,7 @@ def calibrate_collected_replay_deal(
 
     if not 1 <= int(max_attempts) <= 12:
         raise ValueError("max_attempts must be in 1..12")
-    from .cr_native_env import RunnerError
+    from .native_types import RunnerError
 
     replay = prepared.replay
     plays = _replay_card_plays(replay)

@@ -12,11 +12,10 @@ import torch
 
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
-from ...cr_native_env import (
+from ...native_types import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     NATIVE_RENDER_SPEEDS,
-    NativeClashEnv,
     RunnerError,
 )
 from ...match_factory import MatchConfig
@@ -54,9 +53,12 @@ def run_offline_match(
     artifact_dir: Path,
     should_stop: Callable[[], bool] = lambda: False,
     on_ready: Callable[[dict], None] = lambda _info: None,
+    native=None,
 ) -> dict:
     if actor_owner not in (0, 1) or speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("model owner must be 0 or 1 and speed must be a supported native render speed")
+    if native is None:
+        raise RuntimeError("offline match 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     loaded = load_policy_v4(checkpoint, device=device)
     if should_stop():
@@ -64,7 +66,6 @@ def run_offline_match(
         (artifact_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
         return result
     bundle = production_semantic_bundle()
-    native = NativeClashEnv(host, port, timeout=30.0)
     native.public_card_play_events_from_combat_ring = True
     environment = BattleEnvV1(
         native=native,
@@ -81,8 +82,7 @@ def run_offline_match(
         observations, info = environment.reset(
             match_config=match,
             options={
-                "render_mode": "native-render",
-                "pause_native_render": True,
+                "render_mode": "headless",
                 "allow_initial_remaining_runtime_rejections": True,
                 "decision_ticks": POLICY_DECISION_TICKS,
                 "event_driven_decisions": False,

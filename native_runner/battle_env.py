@@ -66,11 +66,10 @@ from .contracts import (
     content_hash,
     frozen_mapping,
 )
-from .cr_native_env import (
+from .native_types import (
     FIRST_PLAYABLE_TICK,
     AbilityAction,
     HandAction,
-    NativeClashEnv,
     RunnerError,
 )
 from .match_factory import (
@@ -371,7 +370,7 @@ class BattleEnvV1:
 
     def __init__(
         self,
-        native: NativeClashEnv | None = None,
+        native: object | None = None,
         *,
         card_catalog: CardSpecCatalog | None = None,
         semantic_subset_contract: SemanticSupportedSubsetV1 | None = None,
@@ -409,7 +408,9 @@ class BattleEnvV1:
             hold_slack_ticks=hold_slack_ticks,
             include_native_digest=include_native_digest,
         )
-        self.native = native or NativeClashEnv()
+        # native=None：纯观测注入模式（native_runner/natobs_env 外部观测端——全部
+        # 引擎 I/O 由外部 raw 帧顶替，self.native 永不被调用）。
+        self.native = native
         verified_timeline = load_game_mode_timeline(STANDARD_GAME_MODE)
         self.mode_timeline = mode_timeline or verified_timeline
         if self.mode_timeline.game_mode_id != STANDARD_GAME_MODE:

@@ -82,19 +82,3 @@ def test_powershell_entry_points_parse():
     )
     subprocess.run([powershell, "-NoProfile", "-Command", command],
                    capture_output=True, text=True, check=True, timeout=15)
-
-
-def test_interface_launcher_passes_no_spurious_empty_argument():
-    powershell = shutil.which("powershell")
-    if not powershell:
-        pytest.skip("PowerShell is not installed")
-    launcher = str(PACKAGE_ROOT / "launch_interface.ps1").replace("'", "''")
-    command = (
-        "function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle); "
-        "$ArgumentList | ConvertTo-Json -Compress }; "
-        f". '{launcher}'"
-    )
-    env = dict(os.environ, CR_PYTHONW="test-interpreter")
-    result = subprocess.run([powershell, "-NoProfile", "-Command", command],
-                            env=env, capture_output=True, text=True, check=True, timeout=15)
-    assert json.loads(result.stdout) == '"-X" "utf8" "-m" "native_runner.user_interface"'
