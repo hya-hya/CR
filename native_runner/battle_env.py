@@ -274,6 +274,14 @@ class _RichObservationContext:
             raise BattleEnvError(f"ordinary object slot {slot} matched a rich null slot")
         return rich_item
 
+    def is_filtered(self, item: Mapping[str, Any]) -> bool:
+        """synth 词表过滤实体——部署口径整体不可见（等价 raw null 行）。"""
+        try:
+            slot = int(item["slot"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return self.snapshot.at_slot(slot) is None
+
 
 @dataclass(frozen=True, slots=True)
 class _CombatEvolutionEntity:
@@ -1127,7 +1135,10 @@ class BattleEnvV1:
                 continue
             item = snapshot.at_slot(int(raw_item["slot"]))
             if item is None:
-                raise BattleEnvError("rich merge produced a null slot for a live object")
+                # 活对象槽位为 None 只可能来自 synth 的刻意词表过滤（raw null
+                # 行已被上方闸过）——与部署侧 natobs 原位 null 化同口径：
+                # 实体整体不可见，不构成 slot 错位。
+                continue
             tower_identity = self._tower_identity_for_item(raw_item)
             canonical_id = (
                 int(tower_identity[0])
@@ -1167,7 +1178,7 @@ class BattleEnvV1:
     def _visible_entity_count(self, raw: Mapping[str, Any], context: _RichObservationContext) -> int:
         count = 0
         for item in raw.get("objects", ()):
-            if item.get("null"):
+            if item.get("null") or context.is_filtered(item):
                 continue
             if self._is_bound_tower_item(item):
                 continue
@@ -1195,6 +1206,8 @@ class BattleEnvV1:
             if self._is_bound_tower_item(item):
                 continue
             if rich_context is not None:
+                if rich_context.is_filtered(item):
+                    continue
                 rich_item = rich_context.item_for_raw(item)
                 if rich_item.entity_key in owner_root_keys:
                     continue

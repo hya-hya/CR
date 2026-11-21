@@ -195,6 +195,27 @@ class NativeObsEnv:
         if us == 1:
             raw = _flip_raw(raw)
             us = 0
+        # 词表外实体（新版 area/效果 LogicData，如 Earthquake
+        # 3703800829）编译词表本无 archetype——在 raw 层剔除使其
+        # 对 _raw_entity_map 与 rich 合成同时不可见；rich_synth
+        # 的 None 占位只兜其它直调方。
+        objs = raw.get("objects")
+        if objs:
+            from native_runner.rich_synth import _resolve_data_gid
+            for o in objs:
+                if o.get("null"):
+                    continue
+                # 塔/系统实体 cardId<=0 不可滤（词表外是常态，且不
+                # 走 entity archetype 路）——只滤 cardId>0 的作战实体。
+                _dg_raw = o.get("dataGlobalId")
+                if (int(o.get("cardId") or 0) > 0
+                        and isinstance(_dg_raw, int)
+                        and not isinstance(_dg_raw, bool)
+                        and _dg_raw > 0
+                        and _resolve_data_gid(o) is None):
+                    # 原位 null 化：删行会让后续 slot 与下标错位
+                    # （RichTelemetryMerge 要求 slot==enumerate 下标）。
+                    o["null"] = True
         self._gen = next(_gen_counter)
         raw.setdefault("generation", self._gen)
         raw.setdefault("stateEpoch", self._gen)
@@ -311,17 +332,36 @@ class NativeObsEnv:
             if cid <= 0 or not nid or nid in self._seen_enemy_plays:
                 continue
             self._seen_enemy_plays.add(nid)
-            self.env._revealed[1].add(cid)
+            # 冠军形态实体的 cardId 报形态卡（Berserker_hero=203000076 等），
+            # 进化形态报运行时形态卡（130xxxxx）。公开出牌契约以 base 卡
+            # 记账——三级解析：卡组直命中 → hero 别名 → 槽位实读（槽位
+            # cardData 进化后报形态 id，槽位下标回查 episode 卡组 base）。
+            from native_runner.normal_form_evidence import (
+                NORMAL_MODE_HERO_FORM_TO_BASE_CARD)
+            deck1 = (self.env.episode_config.deck1
+                     if self.env.episode_config is not None else ())
+            base_cid = cid if cid in deck1 else int(
+                NORMAL_MODE_HERO_FORM_TO_BASE_CARD.get(cid, cid))
+            if base_cid not in deck1:
+                for _i, _dc in enumerate(
+                        _player(raw, 1).get("deck") or ()):
+                    if (int(_dc.get("cardId") or 0) == cid
+                            and _i < len(deck1)):
+                        base_cid = int(deck1[_i])
+                        break
+            if base_cid not in deck1:
+                continue
+            self.env._revealed[1].add(base_cid)
             self.env._emit_event(
                 tick=self.env._canonical_tick(int(raw["tick"])),
                 event_type="action_executed",
                 owner=1,
-                card_id=cid,
+                card_id=base_cid,
                 position=(float(o.get("x") or 0), float(o.get("y") or 0)),
                 data={
                     "source": "entity_spawn_external",
-                    "visible_card_id": cid,
-                    "effective_card_id": cid,
+                    "visible_card_id": base_cid,
+                    "effective_card_id": base_cid,
                     "native_effective_card_id": cid,
                     "native_object_id": nid,
                 },

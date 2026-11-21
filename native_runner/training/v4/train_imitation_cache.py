@@ -47,8 +47,8 @@ from .tensors import RecurrentPolicyStateV4
 @dataclass(frozen=True, slots=True)
 class ReplayUnitV1:
     replay_tag: str
-    sequence_indices: tuple[int, int]
-    sequence_lengths: tuple[int, int]
+    sequence_indices: tuple[int, ...]
+    sequence_lengths: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,13 +153,14 @@ def _units_from_manifest(manifest: Mapping[str, object], selected_tags: set[str]
     result: list[ReplayUnitV1] = []
     for replay_tag, rows in by_tag.items():
         ordered = sorted(rows, key=lambda row: row[1].owner)
-        if len(ordered) != 2 or [row[1].owner for row in ordered] != [0, 1]:
-            raise ValueError(f"replay {replay_tag} does not have exactly two owner lanes")
+        owners = [row[1].owner for row in ordered]
+        if not 1 <= len(ordered) <= 2 or owners != sorted(set(owners)) or any(o not in (0, 1) for o in owners):
+            raise ValueError(f"replay {replay_tag} has invalid owner lanes {owners}")
         result.append(
             ReplayUnitV1(
                 replay_tag=replay_tag,
-                sequence_indices=cast(tuple[int, int], tuple(row[0] for row in ordered)),
-                sequence_lengths=cast(tuple[int, int], tuple(row[1].length for row in ordered)),
+                sequence_indices=tuple(row[0] for row in ordered),
+                sequence_lengths=tuple(row[1].length for row in ordered),
             )
         )
     return tuple(result)
@@ -430,9 +431,10 @@ def main() -> None:
         start_group = int(extra.get("next_group", 0))
 
     training_module = _DistributedImitationModule(policy)
-    ddp = DistributedDataParallel(
-        training_module, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False
-    )
+    ddp = (DistributedDataParallel(
+        training_module, device_ids=[local_rank], output_device=local_rank,
+        broadcast_buffers=False)
+        if world_size > 1 else training_module)
     weights = ILLossWeightsV4()
     autocast_dtype = _autocast_dtype(args.autocast)
     parameter_count = sum(parameter.numel() for parameter in policy.parameters())
