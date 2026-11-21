@@ -513,7 +513,8 @@ def distributed_ppo_update_v4(
                                     selected_result = selected_result.index_select(
                                         0, active_lanes.to(selected_result.device))
                                 win_target = (
-                                    (selected_result > 0).to(evaluated_win.dtype)
+                                    (selected_result > 0)
+                                    .to(device=device, dtype=evaluated_win.dtype)
                                     .unsqueeze(0).expand_as(evaluated_win)
                                 )
                                 win_sum = (
