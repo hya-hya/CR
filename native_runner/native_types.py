@@ -11,7 +11,6 @@ pd 打包位 = form[0:4) | deckSlot+1[22:28) | cost[28:32)。
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
 
 # ---- 网络默认（socket 协议层已退役；保留仅为 CLI 默认值兼容） ----
 DEFAULT_HOST = "127.0.0.1"
@@ -20,10 +19,6 @@ DEFAULT_PORT = 26789
 # ---- 命令生命周期（引擎实测定案） ----
 FIRST_PLAYABLE_TICK = 90
 LIVE_COMMAND_AGE_TICKS = 20
-LIVE_TOUCH_MAX_FUTURE_TICKS = 100
-LIVE_TOUCH_MAX_STALE_TICKS = 20
-LIVE_TOUCH_RETRY_LEAD_TICKS = 10
-COMMAND_CONSUMPTION_STEPS = LIVE_COMMAND_AGE_TICKS + 1
 NATIVE_RENDER_SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0)
 
 # ---- 实体键/卡描述符 ----
@@ -83,51 +78,6 @@ def decode_native_card_parameter(
         form_code=form_code,
         form_name=CARD_FORM_LABELS[form_code],
     )
-
-
-def _decode_observed_hand_card(card: Mapping[str, Any]) -> NativeCardDescriptorV1:
-    try:
-        deck_slot = _response_int(
-            card.get("deckSlot"), "selected native hand deckSlot", minimum=0, maximum=MAX_DECK_SLOTS - 1
-        )
-        cost = _response_int(card.get("cost"), "selected native hand cost", minimum=0, maximum=15)
-        return decode_native_card_parameter(card.get("cardParameter"), expected_deck_slot=deck_slot, expected_cost=cost)
-    except ValueError as error:
-        raise RunnerError("selected native hand card descriptor failed exact packed validation") from error
-
-
-def _observed_command_card_id(card: Mapping[str, Any]) -> int:
-    """Return the exact card ID carried in a native deploy command.
-
-    Ordinary selections use their visible deck card ID. Mirror keeps the
-    visible/root card as Mirror while the native selection's secondary data
-    supplies the effective card expected in the command ``os`` field.
-    """
-
-    value = card.get("commandCardId", card.get("cardId"))
-    return _response_int(value, "selected native hand commandCardId", minimum=1, maximum=0xFFFFFFFF)
-
-
-def _response_int(value: object, label: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise RunnerError(f"invalid {label} in native runner response")
-    if minimum is not None and value < minimum:
-        raise RunnerError(f"invalid {label} in native runner response")
-    if maximum is not None and value > maximum:
-        raise RunnerError(f"invalid {label} in native runner response")
-    return value
-
-
-def _response_bool(value: object, label: str) -> bool:
-    if not isinstance(value, bool):
-        raise RunnerError(f"invalid {label} in native runner response")
-    return value
-
-
-def _response_mapping(value: object, label: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise RunnerError(f"invalid {label} in native runner response")
-    return value
 
 
 @dataclass(frozen=True, slots=True)

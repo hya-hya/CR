@@ -29,6 +29,10 @@ MAX_EXPERT_MICRO_ACTIONS = 2
 NATIVE_TICK_MS = 50
 
 
+def ticks_until_next_policy_window(tick: int) -> int:
+    return POLICY_DECISION_TICKS - tick % POLICY_DECISION_TICKS
+
+
 class ExpertActionAlignmentError(ValueError):
     """An expert command cannot be represented by the current legal candidates."""
 

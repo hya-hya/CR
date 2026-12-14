@@ -394,12 +394,6 @@ class NormalModePolicyReadinessV1:
     case_scope_id: str
 
 
-def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise SemanticSubsetError(f"{label} must be an object")
-    return value
-
-
 @lru_cache(maxsize=1)
 def load_normal_mode_policy_readiness() -> NormalModePolicyReadinessV1:
     """Load the compact supported-card manifest, verified by competitive_data."""

@@ -16,6 +16,7 @@ _belief/terminal）→ 与训练完全同构的 ObservationV1。
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 import os
 import sys
 import time
@@ -25,7 +26,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
-from native_runner.battle_env import BattleEnvV1, _player
+from native_runner.battle_env import BattleEnvError, BattleEnvV1, MIRROR_CARD_ID, _player
 from native_runner.match_factory import MatchConfig, PRINCESS_TOWER_TROOP_ID
 from native_runner.rich_telemetry_adapter import RichTelemetrySnapshot
 from native_runner.rich_synth import synth_rich_snapshot
@@ -34,6 +35,25 @@ _gen_counter = itertools.count(1)
 
 _FIELD_W = 18000
 _FIELD_H = 32000
+
+
+class _ExternalBattleEnv(BattleEnvV1):
+    def _selection_available(
+        self, owner: int, player: Mapping[str, Any], card: Mapping[str, Any],
+    ) -> bool:
+        if super()._selection_available(owner, player, card):
+            return True
+        # 采集帧 保留真实手牌位置和卡组槽。固定费的未装备形态卡
+        # 可直接用身份和槽位建候选，保留未知的原生命令参数。
+        slot = card.get("deckSlot")
+        card_id = card.get("cardId")
+        deck = player.get("deck") or ()
+        if (type(slot) is not int or not 0 <= slot < len(deck)
+                or type(card_id) is not int or card_id == MIRROR_CARD_ID
+                or type(card.get("cost")) is not int or deck[slot].get("cardId") != card_id):
+            return False
+        form = card.get("formCode")
+        return (type(form) is int and form in (0, 1, 2)) or self._episode_form_mask(owner, card_id) == 0
 
 
 def _flip_owner(o: Any) -> Any:
@@ -55,10 +75,10 @@ def _flip_raw(raw: Mapping[str, Any]) -> dict:
     for o in raw.get("objects") or []:
         q = dict(o)
         q["owner"] = _flip_owner(q.get("owner"))
-        if isinstance(q.get("x"), int):
-            q["x"] = _FIELD_W - q["x"]
-        if isinstance(q.get("y"), int):
-            q["y"] = _FIELD_H - q["y"]
+        for key, limit in (("x", _FIELD_W), ("y", _FIELD_H), ("targetX", _FIELD_W), ("targetY", _FIELD_H)):
+            coord = q.get(key)
+            if type(coord) is int and 0 <= coord <= limit:
+                q[key] = limit - coord
         objects.append(q)
     out["objects"] = objects
     crowns = raw.get("crownsRaw")
@@ -82,7 +102,7 @@ class NativeObsEnv:
     def __init__(self, *, ruleset_id: str) -> None:
         # native=None → NativeClashEnv() 仅作占位，不连接任何引擎；
         # 观测数据全部由外部注入。ruleset_id 注入可跳过 manifest 哈希。
-        self.env = BattleEnvV1(native=None, ruleset_id=ruleset_id)
+        self.env = _ExternalBattleEnv(native=None, ruleset_id=ruleset_id)
         # _rich_snapshot_for 原本向引擎要 observe_atomic；外部观测端用
         # 普通观测合成快照顶替——下游转换代码一个字不改。
         self.env._rich_snapshot_for = self._synth_snapshot  # type: ignore[method-assign]
@@ -90,7 +110,7 @@ class NativeObsEnv:
         self._gen = 0
         from collections import deque
         self._hand_hist = deque(maxlen=10)
-        self._last_tick = 0
+        self._last_tick = -1
         self._seen_enemy_plays: set[int] = set()
         self._prev_enemy_nids: set[int] = set()
         self._seen_enemy_spell_ticks: dict[int, set[int]] = {}
@@ -128,54 +148,11 @@ class NativeObsEnv:
         tags = {**dict(config.tags),
                 "tower_troop0_id": match.tower_troop0_id,
                 "tower_troop1_id": match.tower_troop1_id}
-        try:
-            from dataclasses import replace as _dc_replace
-            episode_config = _dc_replace(config, tags=tags)
-        except Exception:
-            episode_config = config
-        env.episode_config = episode_config
+        env.episode_config = replace(config, tags=tags)
         env.episode_id = str(episode_id)
         env._public_metadata_static = None
         env._episode_start_native_tick = 0
-        env._invalidate_rich_cache()
-        env._ordinary_tower_cache.clear()
-        env._action_mask_cache.clear()
-        env._action_player_runtime_cache.clear()
-        env._events.clear()
-        env._event_archive.clear()
-        env._pending.clear()
-        env._pending_abilities.clear()
-        env._revealed = {0: set(), 1: set()}
-        env._belief_elixir = {0: (6.0, 6.0), 1: (6.0, 6.0)}
-        env._entity_birth.clear()
-        env._previous_entities.clear()
-        env._previous_rich_objects.clear()
-        env._previous_player_runtime.clear()
-        env._combat_event_identity = None
-        env._combat_next_sequence = None
-        env._public_card_play_event_identity = None
-        env._public_card_play_next_sequence = None
-        env._combat_native_entity_ids.clear()
-        env._combat_evolution_entities.clear()
-        env._causal_group_by_entity.clear()
-        env._combat_event_kind_by_sequence.clear()
-        env._phase_event_identity = None
-        env._phase_next_sequence = None
-        env._phase_events_by_entity.clear()
-        env._visibility_event_identity = None
-        env._visibility_next_sequence = None
-        env._remaining_event_identity = None
-        env._remaining_next_sequence = None
-        env._remaining_rejected_count_baseline = None
-        env._entity_velocity.clear()
-        env._previous_towers.clear()
-        env._terminated = False
-        env._truncated = False
-        env._trace.clear()
-        env._last_advance_event = False
-        env._tower_object_keys = {}
-        env._activated_king_tower_ids.clear()
-        env._initial_tower_hp.clear()
+        env._reset_observation_state()
         env._primed = False
         self._us = int(us_side)
         self._hand_hist.clear()  # (tick, owner0_hand_tuple) 最近几帧，供出牌注入反查
@@ -183,18 +160,30 @@ class NativeObsEnv:
         self._prev_enemy_nids.clear()
         self._seen_enemy_spell_ticks.clear()
         self._prev_raw = None
+        self._last_tick = -1
 
     def observe(self, raw: Mapping[str, Any], *, us_side: int | None = None):
-        """采集帧 JSON → ObservationV1（原版 env.observe）。
+        """接收一个 采集帧 帧并返回 actor0 视角的 FAIR 观测。"""
+        if not self.ingest(raw, us_side=us_side):
+            return None
+        return self.observe_current()
 
-        训练约定 actor=owner0=下方。真局我方若是 owner1，先整体
-        180° 归一化（owner 0↔1 + x'=18000-x + y'=32000-y），
-        使 obs 永远站在训练视角。"""
-        raw = dict(raw)
+    def observe_current(self):
+        return self.env.observe(owner=0)
+
+    @property
+    def terminated(self) -> bool:
+        return self.env._terminated
+
+    def ingest(self, raw: Mapping[str, Any], *, us_side: int | None = None) -> bool:
+        """更新观测与事件历史，模型可在独立的决策频率上读取。"""
+        tick = raw.get("tick")
+        if type(tick) is not int or tick < 0:
+            raise ValueError("采集帧 缺少非负整数 tick")
+        if tick <= self._last_tick:
+            return False
         us = self._us if us_side is None else int(us_side)
-        if us == 1:
-            raw = _flip_raw(raw)
-            us = 0
+        raw = _flip_raw(raw) if us == 1 else dict(raw)
         # 词表外实体（新版 area/效果 LogicData，如 Earthquake
         # 3703800829）编译词表本无 archetype——在 raw 层剔除使其
         # 对 _raw_entity_map 与 rich 合成同时不可见；rich_synth
@@ -202,7 +191,7 @@ class NativeObsEnv:
         objs = raw.get("objects")
         if objs:
             from native_runner.rich_synth import _resolve_data_gid
-            for o in objs:
+            for slot, o in enumerate(objs):
                 if o.get("null"):
                     continue
                 # 塔/系统实体 cardId<=0 不可滤（词表外是常态，且不
@@ -215,7 +204,9 @@ class NativeObsEnv:
                         and _resolve_data_gid(o) is None):
                     # 原位 null 化：删行会让后续 slot 与下标错位
                     # （RichTelemetryMerge 要求 slot==enumerate 下标）。
-                    o["null"] = True
+                    if objs is raw.get("objects"):
+                        raw["objects"] = list(objs)
+                    raw["objects"][slot] = {**o, "null": True}
         self._gen = next(_gen_counter)
         raw.setdefault("generation", self._gen)
         raw.setdefault("stateEpoch", self._gen)
@@ -223,95 +214,39 @@ class NativeObsEnv:
         # 手牌契约要求 cardId/handIndex/cost 全 int——cost 是卡牌静态
         # 属性，用冻结卡表补齐（探针里来自 CardSelectionBuild，同值）。
         specs = self.env.card_specs
+        players = []
         for p in raw.get("players") or []:
+            p = dict(p)
             for lst_key in ("hand", "deck", "cycle"):
-                for c in p.get(lst_key) or []:
+                rows = p.get(lst_key) or []
+                enriched = []
+                for c in rows:
                     if "cost" not in c and c.get("cardId"):
                         spec = specs.get(int(c["cardId"]))
                         cost = getattr(spec, "elixir_cost", None) if spec is not None else None
                         if cost is not None:
-                            c["cost"] = int(cost)
+                            c = {**c, "cost": int(cost)}
+                    enriched.append(c)
+                if rows:
+                    p[lst_key] = enriched
             nc = p.get("nextCard")
             if isinstance(nc, dict) and "cost" not in nc and nc.get("cardId"):
                 spec = specs.get(int(nc["cardId"]))
                 cost = getattr(spec, "elixir_cost", None) if spec is not None else None
                 if cost is not None:
-                    nc["cost"] = int(cost)
-        self._last_tick = int(raw.get("tick") or 0)
-        p0 = _player(raw, 0)
-        self._hand_hist.append((self._last_tick, tuple(p0.get("hand") or ())))
-        self.env._raw = raw
+                    p["nextCard"] = {**nc, "cost": int(cost)}
+            players.append(p)
+        raw["players"] = players
         env = self.env
-        prev_raw = self._prev_raw  # 帧管线会覆盖 _prev_raw，法术推断要用旧的
-        if env._primed and self._prev_raw is not None \
-                and int(raw["tick"]) > int(self._prev_raw["tick"]):
-            # 训练侧 act() 的每帧管线整体镜像：consume→信念→pending 结案→
-            # 事件派生→terminal。envelope 全空时各 consume 直接早退，
-            # _derive_events 用前后 raw 差分推导战斗事件（训练同款）。
-            before = self._prev_raw
-            ctx = env._rich_context(raw)
-            env._consume_native_public_card_plays(ctx)
-            env._consume_native_phase_events(ctx)
-            vis = env._consume_native_visibility_events(ctx)
-            env._consume_native_remaining_events(ctx)
-            env._consume_native_combat_events(ctx)
-            bt, at = int(before["tick"]), int(raw["tick"])
-            env._update_beliefs(bt, at)
-            resolved = env._resolve_pending(
-                raw, int(time.time() * 1000), native_public_card_plays=())
-            env._resolve_pending_abilities(
-                raw, int(time.time() * 1000), rich_context=ctx)
-            env._derive_events(before, raw, rich_context=ctx,
-                               exact_native_visibility=vis,
-                               resolved_pending=resolved)
-            towers_now = env._extract_towers(raw)
-            term = env._terminal(raw, towers_now)
-            env._terminated = term.ended
-            env._truncated = (not term.ended
-                              and env._canonical_tick(at) >= env.max_battle_ticks)
-        self._prev_raw = raw
-        if not env._primed:
-            # reset() 首帧绑定块整体镜像：6 塔不齐（加载/残影）时返回
-            # None 等下一帧，不产半成品 ObservationV1。
+        prev_raw = self._prev_raw
+        if prev_raw is not None:
+            env._ingest_observation_transition(prev_raw, raw)
+        else:
             try:
-                self.env._tower_object_keys = self.env._bind_tower_object_keys(raw)
-            except Exception:
-                return None
-            env = self.env
-            env._decision_deadline_native = {o: int(raw["tick"]) for o in env.possible_agents}
-            env._belief_elixir = {
-                owner: (
-                    float(_player(raw, owner).get("elixirRaw", 0)) / 10_000.0,
-                    float(_player(raw, owner).get("elixirRaw", 0)) / 10_000.0,
-                )
-                for owner in env.possible_agents
-            }
-            initial_towers = env._extract_towers(raw)
-            env._initial_tower_hp = {t.entity_id: t.max_hitpoints for t in initial_towers}
-            env._previous_towers = {t.entity_id: t for t in initial_towers}
-            ctx = env._rich_context(raw)
-            env._previous_entities = env._raw_entity_map(raw, rich_context=ctx)
-            env._prime_combat_event_cursor(ctx.snapshot)
-            env._prime_phase_event_cursor(ctx.snapshot)
-            env._prime_visibility_event_cursor(ctx.snapshot)
-            env._prime_remaining_event_cursor(ctx.snapshot)
-            env._previous_rich_objects = {
-                cid: ctx.snapshot.objects_by_key[k]
-                for k, cid in ctx.canonical_ids.items()
-                if k in ctx.visible_keys
-            }
-            env._previous_player_runtime = dict(ctx.snapshot.players)
-            plays = env._consume_native_public_card_plays(ctx)
-            env._append_native_public_card_plays(
-                plays,
-                resolved_pending=(),
-                update_belief=False,
-                form_aliases=env._native_form_aliases(ctx),
-            )
-            for eid in env._previous_entities:
-                env._entity_birth[eid] = int(raw["tick"])
-            env._last_potential = {o: env._potential(o, initial_towers) for o in env.possible_agents}
-            env._last_rewards = {0: 0.0, 1: 0.0}
+                keys = env._bind_tower_object_keys(raw)
+            except BattleEnvError:
+                return False
+            env._prime_observation_state(raw, keys)
             env._primed = True
             # 首帧既有敌方实体当初始状态种子，不算出牌
             for o in raw.get("objects") or []:
@@ -410,7 +345,10 @@ class NativeObsEnv:
                             },
                         )
         self._prev_enemy_nids = fresh_nids
-        return self.env.observe(owner=us)
+        self._prev_raw = raw
+        self._last_tick = tick
+        self._hand_hist.append((tick, tuple(_player(raw, 0).get("hand") or ())))
+        return True
 
     # ------------------------------------------------ synthetic snapshot
     def _synth_snapshot(self, raw: Mapping[str, Any]) -> RichTelemetrySnapshot:

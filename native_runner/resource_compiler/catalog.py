@@ -465,37 +465,6 @@ def _competitive_static_nodes(
     return frozenset(nodes)
 
 
-def _runtime_reference_form_names(static_logic: "StaticCardLogicCatalogV1", reachable: frozenset[str]) -> set[str]:
-    result: set[str] = set()
-    for reference in static_logic.references:
-        if str(reference.get("source_node_id")) not in reachable or str(reference.get("status")) != "resolved":
-            continue
-        path = str(reference.get("field_path") or "").rsplit(".", 1)[-1]
-        path = path.split("[", 1)[0]
-        if path == "SpawnData":
-            expected = {str(value) for value in reference.get("expected_namespaces", ())}
-            if not expected.intersection({"CHARACTER", "BUILDING"}):
-                continue
-        elif path not in _RUNTIME_ENTITY_REFERENCE_FIELDS:
-            continue
-        result.update(
-            target.split(".", 1)[1]
-            for raw_target in reference.get("target_node_ids", ())
-            for target in (str(raw_target),)
-            if target.startswith(("CHARACTER.", "BUILDING.", "EXT."))
-        )
-
-    # ActivationSpawnCharacter is an exact Ability field but is not emitted by
-    # the current generic static-reference schema.
-    for node_id in reachable:
-        value = static_logic.nodes[node_id]["merged_record"].get("ActivationSpawnCharacter")
-        if not isinstance(value, str) or not value:
-            continue
-        if any(f"{namespace}.{value}" in static_logic.nodes for namespace in ("CHARACTER", "BUILDING", "EXT")):
-            result.add(value)
-    return result
-
-
 def _spawned_form_names(spec: CardSpecV1) -> set[str]:
     result = set(spec.summoned_forms)
     for operation in spec.mechanics:

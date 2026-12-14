@@ -21,7 +21,7 @@ from .arena import (
     building_footprints_overlap,
     card_placement_legal_world,
     card_placement_mask,
-    cell_to_world,
+    grid_target_to_world,
     native_building_footprint,
     uses_entity_deployment_center,
 )
@@ -882,27 +882,40 @@ class BattleEnvV1:
         # Native tick zero is the episode clock.  The headless warm-up is part
         # of the real elixir/timeline state and must not be subtracted away.
         self._episode_start_native_tick = 0
-        self._raw = dict(raw)
+        self._reset_observation_state()
+        self._prime_observation_state(raw, self._bind_tower_object_keys(raw), prefetched_rich)
+
+        observations = self.observe_all(ObservationTier.FAIR)
+        info = {
+            "episode_id": self.episode_id,
+            "ruleset_id": self.ruleset_id,
+            "native_tick": int(raw["tick"]),
+            "seed": match.seed,
+            "render_mode": render_mode,
+            "empty_recorded_commands": True,
+            "observation_version": ObservationV1.VERSION,
+            "action_version": ActionV1.VERSION,
+            "environment_config": self.environment_config.to_dict(),
+            "semantic_subset_id": self.semantic_subset_contract.subset_id,
+            "semantic_subset_criteria_version": (self.semantic_subset_contract.criteria_version),
+            "runner_attestation_digest": (
+                self.runner_attestation.attestation_digest if self.runner_attestation is not None else None
+            ),
+        }
+        return observations, info
+
+    def _reset_observation_state(self) -> None:
+        """清除训练和外部观测共用的单局状态。"""
+        self._raw = None
         self._invalidate_rich_cache()
         self._ordinary_tower_cache.clear()
         self._action_mask_cache.clear()
         self._action_player_runtime_cache.clear()
-        if prefetched_rich is not None:
-            self._prime_rich_cache(self._raw, prefetched_rich)
         self._events.clear()
         self._event_archive.clear()
         self._pending.clear()
         self._pending_abilities.clear()
         self._revealed = {0: set(), 1: set()}
-        # Initial elixir is deterministic public ruleset state.  Seeding the
-        # belief from it avoids silently assuming six elixir after warm-up.
-        self._belief_elixir = {
-            owner: (
-                float(_player(self._raw, owner).get("elixirRaw", 0)) / 10_000.0,
-                float(_player(self._raw, owner).get("elixirRaw", 0)) / 10_000.0,
-            )
-            for owner in self.possible_agents
-        }
         self._entity_birth.clear()
         self._previous_entities.clear()
         self._previous_rich_objects.clear()
@@ -928,11 +941,31 @@ class BattleEnvV1:
         self._terminated = False
         self._truncated = False
         self._trace.clear()
-        self._decision_deadline_native = {owner: int(raw["tick"]) for owner in self.possible_agents}
         self._last_advance_event = False
-        self._tower_object_keys = self._bind_tower_object_keys(self._raw)
+        self._tower_object_keys = {}
         self._activated_king_tower_ids.clear()
         self._initial_tower_hp.clear()
+
+    def _prime_observation_state(
+        self,
+        raw: Mapping[str, Any],
+        tower_keys: dict[int, int],
+        snapshot: RichTelemetrySnapshot | None = None,
+    ) -> None:
+        self._raw = dict(raw)
+        self._tower_object_keys = tower_keys
+        if snapshot is not None:
+            self._prime_rich_cache(self._raw, snapshot)
+        # Initial elixir is deterministic public ruleset state.  Seeding the
+        # belief from it avoids silently assuming six elixir after warm-up.
+        self._belief_elixir = {
+            owner: (
+                float(_player(self._raw, owner).get("elixirRaw", 0)) / 10_000.0,
+                float(_player(self._raw, owner).get("elixirRaw", 0)) / 10_000.0,
+            )
+            for owner in self.possible_agents
+        }
+        self._decision_deadline_native = {owner: int(raw["tick"]) for owner in self.possible_agents}
         initial_towers = self._extract_towers(self._raw)
         self._initial_tower_hp = {tower.entity_id: tower.max_hitpoints for tower in initial_towers}
         self._previous_towers = {tower.entity_id: tower for tower in initial_towers}
@@ -960,24 +993,49 @@ class BattleEnvV1:
         self._last_potential = {owner: self._potential(owner, initial_towers) for owner in self.possible_agents}
         self._last_rewards = {0: 0.0, 1: 0.0}
 
-        observations = self.observe_all(ObservationTier.FAIR)
-        info = {
-            "episode_id": self.episode_id,
-            "ruleset_id": self.ruleset_id,
-            "native_tick": int(raw["tick"]),
-            "seed": match.seed,
-            "render_mode": render_mode,
-            "empty_recorded_commands": True,
-            "observation_version": ObservationV1.VERSION,
-            "action_version": ActionV1.VERSION,
-            "environment_config": self.environment_config.to_dict(),
-            "semantic_subset_id": self.semantic_subset_contract.subset_id,
-            "semantic_subset_criteria_version": (self.semantic_subset_contract.criteria_version),
-            "runner_attestation_digest": (
-                self.runner_attestation.attestation_digest if self.runner_attestation is not None else None
-            ),
-        }
-        return observations, info
+    def _ingest_observation_transition(
+        self,
+        before: Mapping[str, Any],
+        after: Mapping[str, Any],
+        prefetched_rich: RichTelemetrySnapshot | None = None,
+    ) -> tuple[tuple[TowerStateV1, ...], TerminalV1]:
+        """应用一段原生观测，更新双方共享的事件、信念和终局状态。"""
+        self._raw = dict(after)
+        self._invalidate_rich_cache()
+        if prefetched_rich is not None:
+            self._prime_rich_cache(self._raw, prefetched_rich)
+        after_rich_context = self._rich_context(after)
+        native_public_card_plays = self._consume_native_public_card_plays(after_rich_context)
+        self._consume_native_phase_events(after_rich_context)
+        exact_native_visibility = self._consume_native_visibility_events(after_rich_context)
+        self._consume_native_remaining_events(after_rich_context)
+        self._consume_native_combat_events(after_rich_context)
+        after_native_tick = int(after["tick"])
+        if self._last_advance_event:
+            self._decision_deadline_native = {owner: after_native_tick for owner in self.possible_agents}
+        self._update_beliefs(int(before["tick"]), after_native_tick)
+        resolved_pending = self._resolve_pending(
+            after, int(time.time() * 1000), native_public_card_plays=native_public_card_plays
+        )
+        self._append_native_public_card_plays(
+            native_public_card_plays,
+            resolved_pending=resolved_pending,
+            update_belief=True,
+            form_aliases=self._native_form_aliases(after_rich_context),
+        )
+        self._resolve_pending_abilities(after, int(time.time() * 1000), rich_context=after_rich_context)
+        self._derive_events(
+            before,
+            after,
+            rich_context=after_rich_context,
+            exact_native_visibility=exact_native_visibility,
+            resolved_pending=resolved_pending,
+        )
+        after_towers = self._extract_towers(after)
+        terminal = self._terminal(after, after_towers)
+        self._terminated = terminal.ended
+        self._truncated = not self._terminated and self._canonical_tick(after_native_tick) >= self.max_battle_ticks
+        return after_towers, terminal
 
     def _invalidate_rich_cache(self) -> None:
         self._rich_cache_identity = None
@@ -1969,6 +2027,11 @@ class BattleEnvV1:
         self._runtime_placement_cache[key] = (base, result)
         return result
 
+    def _selection_available(
+        self, owner: int, player: Mapping[str, Any], card: Mapping[str, Any],
+    ) -> bool:
+        return card.get("cardParameter") is not None and card.get("cost") is not None
+
     def action_mask(self, owner: int, raw: Mapping[str, Any] | None = None) -> ActionMaskV1:
         source = raw or self.raw_observation
         deadline = self._decision_deadline_native.get(owner, int(source.get("tick", 0)))
@@ -2051,7 +2114,7 @@ class BattleEnvV1:
                 reasons[str(slot)] = "pending_execution"
             elif busy:
                 reasons[str(slot)] = "busy_pending"
-            elif card.get("cardParameter") is None or card.get("cost") is None:
+            elif not self._selection_available(owner, player, card):
                 reasons[str(slot)] = "native_selection_unavailable"
             elif int(card["cost"]) * 10_000 > effective_elixir_raw:
                 has_unaffordable = True
@@ -2338,11 +2401,7 @@ class BattleEnvV1:
 
     def _world_target(self, action: ActionV1) -> tuple[int, int]:
         assert action.target_grid is not None
-        x, y = cell_to_world(action.target_grid)
-        if action.subcell_offset is not None:
-            x += int(round(action.subcell_offset[0] * 1000))
-            y += int(round(action.subcell_offset[1] * 1000))
-        return min(max(x, 0), 17_999), min(max(y, 0), 31_999)
+        return grid_target_to_world(action.target_grid, action.subcell_offset)
 
     def _ticks_until_affordable(self, action: ActionV1, raw: Mapping[str, Any]) -> int:
         assert action.hand_slot is not None
@@ -2758,41 +2817,8 @@ class BattleEnvV1:
         if prefetched_rich is None:
             after, prefetched_rich = self._atomic_observation_pair()
 
-        self._raw = dict(after)
-        self._invalidate_rich_cache()
-        if prefetched_rich is not None:
-            self._prime_rich_cache(self._raw, prefetched_rich)
-        after_rich_context = self._rich_context(after)
-        native_public_card_plays = self._consume_native_public_card_plays(after_rich_context)
-        self._consume_native_phase_events(after_rich_context)
-        exact_native_visibility = self._consume_native_visibility_events(after_rich_context)
-        self._consume_native_remaining_events(after_rich_context)
-        self._consume_native_combat_events(after_rich_context)
+        after_towers, terminal = self._ingest_observation_transition(before, after, prefetched_rich)
         after_native_tick = int(after["tick"])
-        if self._last_advance_event:
-            self._decision_deadline_native = {owner: after_native_tick for owner in self.possible_agents}
-        self._update_beliefs(before_native_tick, after_native_tick)
-        resolved_pending = self._resolve_pending(
-            after, int(time.time() * 1000), native_public_card_plays=native_public_card_plays
-        )
-        self._append_native_public_card_plays(
-            native_public_card_plays,
-            resolved_pending=resolved_pending,
-            update_belief=True,
-            form_aliases=self._native_form_aliases(after_rich_context),
-        )
-        self._resolve_pending_abilities(after, int(time.time() * 1000), rich_context=after_rich_context)
-        self._derive_events(
-            before,
-            after,
-            rich_context=after_rich_context,
-            exact_native_visibility=exact_native_visibility,
-            resolved_pending=resolved_pending,
-        )
-        after_towers = self._extract_towers(after)
-        terminal = self._terminal(after, after_towers)
-        self._terminated = terminal.ended
-        self._truncated = not self._terminated and self._canonical_tick(after_native_tick) >= self.max_battle_ticks
         self._last_rewards = self._rewards(
             before_towers, after_towers, terminal, max(1, after_native_tick - before_native_tick)
         )

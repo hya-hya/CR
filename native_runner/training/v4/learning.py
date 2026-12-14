@@ -15,14 +15,17 @@ from typing import Sequence, cast
 import torch
 from torch import Tensor
 
+from . import training_core
 from .model import UniversalCardPolicyV4
 from .tensors import (
+    TimeMajorRecords,
     ActionEvaluationComponentsV4,
     ActionSequenceV4,
     EncodedObservationV4,
     RecurrentPolicyStateV4,
     UniversalSemanticBatchV4,
     concatenate_padded_tensor_records,
+    concatenate_tensor_records,
 )
 
 
@@ -35,6 +38,7 @@ class RecurrentEvaluationV4:
     value: Tensor
     components: ActionEvaluationComponentsV4
     final_state: RecurrentPolicyStateV4
+    anticipation_logits: Tensor | None = None
 
 
 def _validate_time_batch_mask(value: Tensor, *, time_steps: int, batch_size: int, label: str) -> None:
@@ -55,20 +59,27 @@ def evaluate_recurrent_sequence(
     validate: bool = True,
     preencode_observations: bool = False,
     encoded_observations: Sequence[EncodedObservationV4] | None = None,
+    batch_imitation_actions: bool = False,
+    fast_il: bool = False,
+    observations_prevalidated: bool = False,
 ) -> RecurrentEvaluationV4:
     """Teacher-force actions; callers detach state between TBPTT chunks."""
 
     time_steps = len(observations)
     if time_steps == 0 or len(actions) != time_steps:
         raise ValueError("observations and actions need the same nonzero length")
-    batch_size = observations[0].batch_size
-    if any(item.batch_size != batch_size for item in observations):
+    first = observations.flat if isinstance(observations, TimeMajorRecords) else observations[0]
+    batch_size = observations.batch_size if isinstance(observations, TimeMajorRecords) else first.batch_size
+    if isinstance(observations, TimeMajorRecords):
+        if first.batch_size != time_steps * batch_size:
+            raise ValueError("扁平观测数量与时间和批量不符")
+    elif any(item.batch_size != batch_size for item in observations):
         raise ValueError("all sequence observations must have the same batch size")
     _validate_time_batch_mask(episode_start, time_steps=time_steps, batch_size=batch_size, label="episode_start")
     if preencode_observations and encoded_observations is not None:
         raise ValueError("pass preencoding mode or encoded observations, not both")
 
-    device = observations[0].match_scalars.device
+    device = first.match_scalars.device
     if episode_start.device != device:
         raise ValueError("episode_start and observations must share a device")
     state = initial_state or model.initial_state(batch_size, device=device)
@@ -80,8 +91,38 @@ def evaluate_recurrent_sequence(
         raise ValueError("encoded observations must preserve [T,B]")
     evaluation_observations = observations
     if preencode_observations:
-        flat_observations = cast(UniversalSemanticBatchV4, concatenate_padded_tensor_records(tuple(observations)))
-        encoded_flat = model.encode_observation(flat_observations, validate=validate)
+        flat_observations = (
+            observations.flat if isinstance(observations, TimeMajorRecords)
+            else cast(UniversalSemanticBatchV4, concatenate_padded_tensor_records(tuple(observations)))
+        )
+        encoded_flat = model.encode_observation(
+            flat_observations, validate=validate and not observations_prevalidated, trim_il_padding=fast_il,
+        )
+        if batch_imitation_actions and training_core.training_ops is not None:
+            output = model.evaluate_imitation_sequence(
+                flat_observations, encoded_flat, state,
+                actions.flat if isinstance(actions, TimeMajorRecords)
+                else cast(ActionSequenceV4, concatenate_tensor_records(tuple(actions))), episode_start,
+                gate_temperature=gate_temperature, action_temperature=action_temperature,
+                continue_temperature=continue_temperature, validate=validate, fused_lstm=fast_il,
+            )
+            if output.action_components is None:
+                raise RuntimeError("批量模仿学习缺少动作分量")
+
+            def restore_time(value: Tensor | None) -> Tensor | None:
+                return None if value is None else value.unflatten(0, (time_steps, batch_size))
+
+            return RecurrentEvaluationV4(
+                log_prob=output.log_prob.unflatten(0, (time_steps, batch_size)),
+                entropy=output.entropy.unflatten(0, (time_steps, batch_size)),
+                value=output.value.unflatten(0, (time_steps, batch_size)),
+                components=ActionEvaluationComponentsV4(**{
+                    item.name: restore_time(getattr(output.action_components, item.name))
+                    for item in fields(ActionEvaluationComponentsV4)
+                }),
+                final_state=output.next_state,
+                anticipation_logits=restore_time(output.anticipation_logits),
+            )
         evaluation_observations = tuple(
             flat_observations.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)
         )
@@ -162,6 +203,9 @@ def discounted_returns(
     if torch.any(truncated & ~torch.isfinite(truncation_values)):
         raise ValueError("truncated transitions need finite bootstrap values")
 
+    if training_core.training_ops is not None:
+        return training_core.training_ops.discounted_returns(rewards, terminated, truncated, truncation_values, gamma)
+
     running = torch.zeros(batch_size, device=rewards.device, dtype=rewards.dtype)
 
     result = torch.empty_like(rewards)
@@ -205,6 +249,9 @@ def generalized_advantage_estimate(
         raise ValueError("GAE tensors must be floating point")
     if not all(torch.isfinite(item).all() for item in (rewards, values, next_values)):
         raise ValueError("GAE tensors must be finite")
+
+    if training_core.training_ops is not None:
+        return training_core.training_ops.gae(rewards, values, next_values, terminated, truncated, gamma, gae_lambda)
 
     not_terminal = (~terminated).to(rewards.dtype)
     deltas = rewards + float(gamma) * not_terminal * next_values - values

@@ -113,6 +113,13 @@ class ShadowCandidateLegality:
             result &= ~blocked
         return result
 
+    @staticmethod
+    def initial_mask(candidates: ActionCandidatesV4) -> Tensor:
+        """第一张牌之前没有占用的手牌、互斥组和建筑，直接用原生落点掩码。"""
+        affordable = candidates.cost <= candidates.elixir[:, None] + 1e-6
+        has_target = (candidates.target_mode != TARGET_GRID) | candidates.placement.flatten(2).any(dim=-1)
+        return candidates.mask & affordable & has_target
+
     def candidate_mask(self) -> Tensor:
         result = self.base.mask & ~self.used_candidate & (self.base.cost <= self.remaining_elixir[:, None] + 1e-6)
         result &= ~((self.selected_count[:, None] > 0) & (self.base.native_visible_card_id == MIRROR_CARD_ID))
@@ -143,9 +150,10 @@ class ShadowCandidateLegality:
             )
         return bins[None] >= self.previous_delay_offset_bin[:, None]
 
-    def shadow_features(self, *, step: int) -> Tensor:
+    def shadow_features(self, *, step: int, legal: Tensor | None = None) -> Tensor:
         output = self.remaining_elixir.new_zeros(self.remaining_elixir.shape[0], self.config.shadow_feature_dim)
-        legal = self.candidate_mask()
+        if legal is None:
+            legal = self.candidate_mask()
         output[:, 0] = self.remaining_elixir / 10.0
         output[:, 1] = float(step) / float(self.config.max_micro_actions)
         output[:, 2] = self.used_candidate.float().mean(dim=-1)

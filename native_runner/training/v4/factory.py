@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Mapping, Sequence
 
@@ -75,16 +75,26 @@ def production_semantic_bundle() -> ProductionSemanticBundleV4:
 
 
 def build_production_model_v4(
-    *, device: torch.device | str | None = None, critic_privileged: bool = False
+    *,
+    device: torch.device | str | None = None,
+    critic_privileged: bool = False,
+    config: ModelConfigV4 | None = None,
 ) -> UniversalCardPolicyV4:
     bundle = production_semantic_bundle()
+    effective_config = config
+    if critic_privileged:
+        effective_config = (
+            replace(effective_config, critic_privileged=True)
+            if effective_config is not None
+            else ModelConfigV4(critic_privileged=True)
+        )
     model = UniversalCardPolicyV4(
         bundle.card_catalog,
         ability_catalog=bundle.ability_catalog,
         entity_archetype_catalog=bundle.entity_archetype_catalog,
         effect_catalog=bundle.effect_catalog,
         mechanic_profile_catalog=bundle.mechanic_profile_catalog,
-        config=ModelConfigV4(critic_privileged=critic_privileged) if critic_privileged else None,
+        config=effective_config,
     )
     return model if device is None else model.to(device)
 
@@ -173,7 +183,8 @@ def build_episode_tensorizers_v4(
 
 
 def build_episode_tensorizer_v4(
-    episode: EpisodeConfigV1, *, actor_owner: int, horizontal_mirror: bool = False
+    episode: EpisodeConfigV1, *, actor_owner: int, horizontal_mirror: bool = False,
+    reject_unknown_public_semantics: bool = True,
 ) -> UniversalObservationTensorizerV4:
     """Build one actor view while retaining both decks in its public tracker.
 
@@ -203,7 +214,7 @@ def build_episode_tensorizer_v4(
         tracker=_public_tracker_v4(bundle, decks, roles),
         deck_roles=roles[actor_owner],
         horizontal_mirror=horizontal_mirror,
-        reject_unknown_public_semantics=True,
+        reject_unknown_public_semantics=reject_unknown_public_semantics,
     )
 
 

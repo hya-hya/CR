@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 import math
 
 import torch
 from torch import Tensor, nn
 from torch.distributions import Categorical
+import torch.nn.functional as F
 
+from . import training_core
 from .catalog import AbilityCatalogV1, CardCatalogV1, EntityArchetypeCatalogV1
 from .components import (
     ActiveEffectEncoder,
@@ -29,6 +32,8 @@ from .components import (
     masked_logits,
     mlp,
 )
+from .forecast import HORIZONS
+from .lane_encoder import LaneEncoder, PlacementEncoder, ResponseEncoder
 from .mechanics import EffectSemanticCatalogV1, MechanicProfileCatalogV1
 from .config import ModelConfigV4, UNIVERSAL_ACTION_VERSION, UNIVERSAL_OBSERVATION_VERSION, UNIVERSAL_POLICY_VERSION
 from .decoding import ShadowCandidateLegality
@@ -108,6 +113,35 @@ def _reduce_log_prob_components_v4(components: ActionEvaluationComponentsV4) -> 
     )
 
 
+class _SequenceLSTMCell(nn.LSTMCell):
+    """单步和融合序列共用一组参数，保留原有 LSTMCell 检查点字段。"""
+
+    def sequence_weights(self) -> tuple[Tensor, ...]:
+        return self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        if not self.weight_ih.is_cuda or not torch.backends.cudnn.enabled:
+            return self
+
+        # 与 nn.LSTM.flatten_parameters 使用同一布局。仅在迁移设备或转换精度时
+        # 整理，避免融合序列每次调用都产生副本，也不在前向期间改写参数地址。
+        weights = self.sequence_weights()
+        if not all(w.dtype == self.weight_ih.dtype and torch.backends.cudnn.is_acceptable(w) for w in weights):
+            return self
+        if len({w.untyped_storage().data_ptr() for w in weights}) != len(weights):
+            return self
+        if torch._use_cudnn_rnn_flatten_weight():
+            from torch.backends.cudnn.rnn import get_cudnn_mode
+
+            with torch.cuda.device_of(self.weight_ih), torch.no_grad():
+                torch._cudnn_rnn_flatten_weight(
+                    weights, len(weights), self.input_size, get_cudnn_mode("LSTM"),
+                    self.hidden_size, 0, 1, False, False,
+                )
+        return self
+
+
 class UniversalCardPolicyV4(nn.Module):
     """Global-card policy with one LSTM and candidate-pointer actions."""
 
@@ -157,25 +191,29 @@ class UniversalCardPolicyV4(nn.Module):
         if entity_archetype_catalog.vocab_size > config.child_archetype_count:
             raise ValueError("EntityArchetypeCatalog exceeds ModelConfigV4 capacity")
 
-        self.effect_encoder = EffectSemanticEncoder(config, effect_catalog)
-        self.mechanic_profile_encoder = MechanicProfileEncoder(config, mechanic_profile_catalog)
-        self.active_effect_encoder = ActiveEffectEncoder(config)
-        self.card_encoder = GlobalCardEncoder(config, catalog, mechanic_profile_catalog)
-        self.child_encoder = LocalChildSetEncoder(config, self.card_encoder, mechanic_profile_catalog)
-        self.group_encoder = BattleGroupEncoder(config, self.card_encoder)
-        self.tower_encoder = TowerEncoder(config, mechanic_profile_catalog)
-        self.card_token_encoder = CardTokenEncoder(config, self.card_encoder)
-        self.relation_transformer = RelationTransformerV4(config)
-        self.spatial_encoder = SpatialScatterEncoder(config)
-        self.scalar_encoder = GenericScalarEncoder(config)
-        self.event_encoder = EventSetEncoder(config, self.card_encoder)
-        self.previous_action_encoder = PreviousActionEncoder(config, self.card_encoder, mechanic_profile_catalog)
-        self.candidate_encoder = CandidateEncoder(
-            config,
-            self.card_encoder,
-            ability_features=ability_catalog.feature_tensor(config),
-            mechanic_catalog=mechanic_profile_catalog,
-        )
+        if config.lane_encoder:
+            self.lane_encoder = LaneEncoder(config, catalog, effect_catalog.vocab_size)
+            self.placement_encoder = PlacementEncoder(config)
+        else:
+            self.effect_encoder = EffectSemanticEncoder(config, effect_catalog)
+            self.mechanic_profile_encoder = MechanicProfileEncoder(config, mechanic_profile_catalog)
+            self.active_effect_encoder = ActiveEffectEncoder(config)
+            self.card_encoder = GlobalCardEncoder(config, catalog, mechanic_profile_catalog)
+            self.child_encoder = LocalChildSetEncoder(config, self.card_encoder, mechanic_profile_catalog)
+            self.group_encoder = BattleGroupEncoder(config, self.card_encoder)
+            self.tower_encoder = TowerEncoder(config, mechanic_profile_catalog)
+            self.card_token_encoder = CardTokenEncoder(config, self.card_encoder)
+            self.relation_transformer = RelationTransformerV4(config)
+            self.spatial_encoder = SpatialScatterEncoder(config)
+            self.scalar_encoder = GenericScalarEncoder(config)
+            self.event_encoder = EventSetEncoder(config, self.card_encoder)
+            self.previous_action_encoder = PreviousActionEncoder(config, self.card_encoder, mechanic_profile_catalog)
+            self.candidate_encoder = CandidateEncoder(
+                config,
+                self.card_encoder,
+                ability_features=ability_catalog.feature_tensor(config),
+                mechanic_catalog=mechanic_profile_catalog,
+            )
 
         core_input_width = (
             config.token_dim
@@ -185,10 +223,10 @@ class UniversalCardPolicyV4(nn.Module):
             + config.previous_action_dim
             + config.candidate_summary_dim
         )
-        if core_input_width != 896:
+        if not config.lane_encoder and core_input_width != 896:
             raise ValueError("V4 core concatenation must have width 896")
         self.input_projection = mlp(core_input_width, config.lstm_input_dim)
-        self.lstm_core = nn.LSTMCell(config.lstm_input_dim, config.lstm_hidden_dim)
+        self.lstm_core = _SequenceLSTMCell(config.lstm_input_dim, config.lstm_hidden_dim)
         self.core_output_norm = nn.LayerNorm(config.lstm_hidden_dim)
 
         self.scene_policy_skip = nn.Linear(config.token_dim, config.lstm_hidden_dim)
@@ -232,6 +270,9 @@ class UniversalCardPolicyV4(nn.Module):
         self.location_film = nn.Linear(128, 2 * config.spatial_hidden_channels)
         self.location_key = nn.Conv2d(config.spatial_hidden_channels, 128, kernel_size=1)
         self.location_query = mlp(location_condition_width, 256, 128)
+        if config.location_head_stable:
+            # 可学习有界温度标量（前向钳制至 [0.25, 3.0]），配合 QK-Norm 确保位置 logits 硬有界。
+            self.location_log_scale = nn.Parameter(torch.zeros(()))
         self.no_target_embedding = nn.Parameter(torch.empty(128))
         nn.init.normal_(self.no_target_embedding, std=0.02)
 
@@ -258,6 +299,15 @@ class UniversalCardPolicyV4(nn.Module):
         self._ppo_rollout_sampling = True
         self._ppo_location_head_fp32 = False
         self._initialize_action_priors()
+        if config.lane_encoder:
+            self.response_encoder = ResponseEncoder(config)
+            if config.anticipation:
+                self.anticipation_head = nn.Linear(config.lstm_hidden_dim, len(HORIZONS) * catalog.vocab_size)
+                self.register_buffer("horizons", torch.tensor(HORIZONS, dtype=torch.long), persistent=False)
+            # 用零初始化的有界残差学习每张牌在当前局势下的常用落点。
+            self.cell_bias = nn.Linear(128, config.board_height * config.board_width)
+            nn.init.zeros_(self.cell_bias.weight)
+            nn.init.zeros_(self.cell_bias.bias)
 
     def _initialize_action_priors(self) -> None:
         gate = self.gate_head[-1]
@@ -375,15 +425,23 @@ class UniversalCardPolicyV4(nn.Module):
             cell=torch.zeros(shape, device=actual_device, dtype=actual_dtype),
         )
 
-    def encode_observation(self, batch: UniversalSemanticBatchV4, *, validate: bool = True) -> EncodedObservationV4:
+    def validate_observation(self, batch: UniversalSemanticBatchV4) -> None:
+        batch.validate(
+            self.config,
+            card_vocab_size=self.catalog.vocab_size,
+            ability_vocab_size=self.ability_catalog.vocab_size,
+            entity_archetype_vocab_size=self.entity_archetype_catalog.vocab_size,
+            effect_vocab_size=self.effect_catalog.vocab_size,
+        )
+
+    def encode_observation(self, batch: UniversalSemanticBatchV4, *, validate: bool = True,
+                           trim_il_padding: bool = False) -> EncodedObservationV4:
         if validate:
-            batch.validate(
-                self.config,
-                card_vocab_size=self.catalog.vocab_size,
-                ability_vocab_size=self.ability_catalog.vocab_size,
-                entity_archetype_vocab_size=(self.entity_archetype_catalog.vocab_size),
-                effect_vocab_size=self.effect_catalog.vocab_size,
-            )
+            self.validate_observation(batch)
+        if trim_il_padding:
+            batch = batch.trim_il_padding()
+        if self.config.lane_encoder:
+            return self.lane_encoder(batch)
         effect_memory = self.effect_encoder.all_effects()
         profile_memory = self.mechanic_profile_encoder(effect_memory)
         child_effects, tower_effects = self.active_effect_encoder(
@@ -460,8 +518,11 @@ class UniversalCardPolicyV4(nn.Module):
             raise ValueError("critic_privileged disabled")
         if critic_priv is None:
             return torch.zeros(batch_size, self.config.critic_priv_dim, device=device)
-        profile_memory = self.mechanic_profile_encoder(self.effect_encoder.all_effects())
-        tokens = self.card_token_encoder(critic_priv, owner_type=1, profile_memory=profile_memory)
+        if self.config.lane_encoder:
+            tokens = self.lane_encoder.card_tokens(critic_priv, self.lane_encoder.card_table())
+        else:
+            profile_memory = self.mechanic_profile_encoder(self.effect_encoder.all_effects())
+            tokens = self.card_token_encoder(critic_priv, owner_type=1, profile_memory=profile_memory)
         tokens = tokens * critic_priv.mask.unsqueeze(-1).to(tokens.dtype)
         return torch.relu(self.priv_encoder(tokens.reshape(batch_size, -1)))
 
@@ -473,15 +534,23 @@ class UniversalCardPolicyV4(nn.Module):
         expected_state = (batch_size, self.config.lstm_hidden_dim)
         if tuple(state.hidden.shape) != expected_state or tuple(state.cell.shape) != (expected_state):
             raise ValueError("V4 recurrent state has the wrong shape")
-        if episode_start is None:
-            keep = torch.ones(batch_size, 1, dtype=state.hidden.dtype, device=state.hidden.device)
+        if episode_start is not None and (
+            tuple(episode_start.shape) != (batch_size,) or episode_start.dtype != torch.bool
+        ):
+            raise ValueError("episode_start must be bool [B]")
+        if training_core.training_ops is not None:
+            next_hidden, next_cell = training_core.training_ops.recurrent_cell(
+                self._core_input(encoded), state.hidden, state.cell, episode_start,
+                *self.lstm_core.sequence_weights(),
+            )
         else:
-            if tuple(episode_start.shape) != (batch_size,) or (episode_start.dtype != torch.bool):
-                raise ValueError("episode_start must be bool [B]")
-            keep = (~episode_start).unsqueeze(-1).to(state.hidden.dtype)
-        hidden = state.hidden * keep
-        cell = state.cell * keep
-        next_hidden, next_cell = self.lstm_core(self._core_input(encoded), (hidden, cell))
+            if episode_start is None:
+                keep = torch.ones(batch_size, 1, dtype=state.hidden.dtype, device=state.hidden.device)
+            else:
+                keep = (~episode_start).unsqueeze(-1).to(state.hidden.dtype)
+            hidden = state.hidden * keep
+            cell = state.cell * keep
+            next_hidden, next_cell = self.lstm_core(self._core_input(encoded), (hidden, cell))
         return self._policy_context(encoded, next_hidden, next_cell, critic_priv_vec=critic_priv_vec)
 
     def _core_input(self, encoded: EncodedObservationV4) -> Tensor:
@@ -580,6 +649,24 @@ class UniversalCardPolicyV4(nn.Module):
     def _location_logits(
         self, decoder_context: Tensor, candidate_memory: Tensor, spatial_memory: Tensor
     ) -> tuple[Tensor, Tensor]:
+        if self.config.location_head_stable:
+            with torch.autocast(device_type=decoder_context.device.type, enabled=False):
+                condition_input = torch.cat((decoder_context.float(), candidate_memory.float()), dim=-1)
+                condition = self.location_condition(condition_input)
+                raw_gamma, raw_beta = self.location_film(condition).chunk(2, dim=-1)
+                gamma = torch.tanh(raw_gamma)
+                beta = 2.0 * torch.tanh(raw_beta)
+                conditioned = spatial_memory.float() * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
+                raw_keys = self.location_key(conditioned)
+                key_dim = raw_keys.shape[1]
+                keys = F.layer_norm(raw_keys.permute(0, 2, 3, 1), (key_dim,)).permute(0, 3, 1, 2).contiguous()
+                query = F.layer_norm(self.location_query(condition_input), (key_dim,))
+                scale = self.location_log_scale.float().clamp(math.log(0.25), math.log(3.0)).exp()
+                logits = scale * torch.einsum("bd,bdhw->bhw", query, keys) / math.sqrt(key_dim)
+                if self.config.lane_encoder:
+                    bias = self.cell_bias(query).reshape_as(logits)
+                    logits = logits + 4.0 * torch.tanh(0.25 * bias)
+            return logits, keys
         if self._ppo_location_head_fp32:
             with torch.autocast(device_type=decoder_context.device.type, enabled=False):
                 condition_input = torch.cat((decoder_context.float(), candidate_memory.float()), dim=-1)
@@ -644,6 +731,8 @@ class UniversalCardPolicyV4(nn.Module):
         preselected_gate: Tensor | None = None,
         include_gate_diag: bool = False,
         action_mix: float = 0.0,
+        skip_wait_actions: bool = False,
+        skip_unused_second: bool = False,
     ) -> PolicyOutputV4:
         config = self.config
         candidates = batch.candidates
@@ -653,12 +742,8 @@ class UniversalCardPolicyV4(nn.Module):
         if forced_actions is not None:
             if validate:
                 forced_actions.validate(config, candidate_count=candidate_count)
-            resolved = self._resolve_candidate_indices(batch, forced_actions)
-        else:
-            resolved = None
 
-        shadow = ShadowCandidateLegality(candidates, config)
-        initial_legal = shadow.candidate_mask()
+        initial_legal = ShadowCandidateLegality.initial_mask(candidates)
         gate_logits = self.gate_head(context.policy_context)
         gate_mask = torch.stack(
             (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
@@ -693,6 +778,47 @@ class UniversalCardPolicyV4(nn.Module):
         gate_log_prob = gate_distribution.log_prob(gate)
         gate_entropy = gate_distribution.entropy()
         act = gate == GATE_ACT
+        if skip_wait_actions and forced_actions is not None:
+            active = act.nonzero(as_tuple=False).flatten()
+            if active.numel() < batch_size:
+                # 全 WAIT 的批仍保留一个零梯度分支，使 DDP 和优化器看到与稠密解码相同的参数。
+                if active.numel() == 0:
+                    active = torch.zeros(1, dtype=torch.long, device=device)
+                decoded = self._decode(
+                    batch.index_select(active), context.index_select(active), sample=False,
+                    forced_actions=forced_actions.index_select(active), gate_temperature=gate_temperature,
+                    action_temperature=action_temperature, continue_temperature=continue_temperature,
+                    validate=validate, action_mix=action_mix, skip_unused_second=skip_unused_second,
+                )
+                selected_components = decoded.action_components
+                if selected_components is None:
+                    raise RuntimeError("专家动作解码缺少动作分量")
+                components = {
+                    name: base.index_copy(0, active, selected)
+                    for name, base, selected in (
+                        ("gate_log_prob", gate_log_prob, selected_components.gate_log_prob),
+                        ("gate_entropy", gate_entropy, selected_components.gate_entropy),
+                    )
+                }
+                for item in fields(ActionEvaluationComponentsV4):
+                    if item.name in components or item.name == "target_log_probs":
+                        continue
+                    selected = getattr(selected_components, item.name)
+                    components[item.name] = selected.new_zeros((batch_size, *selected.shape[1:])).index_copy(
+                        0, active, selected,
+                    )
+                return PolicyOutputV4(
+                    actions=forced_actions,
+                    log_prob=gate_log_prob.index_copy(0, active, decoded.log_prob),
+                    entropy=gate_entropy.index_copy(0, active, decoded.entropy),
+                    value=context.value,
+                    next_state=context.next_state,
+                    win_value=context.win_value,
+                    action_components=ActionEvaluationComponentsV4(**components),
+                )
+
+        shadow = ShadowCandidateLegality(candidates, config)
+        resolved = None if forced_actions is None else self._resolve_candidate_indices(batch, forced_actions)
 
         candidate_index = torch.full((batch_size, config.max_micro_actions), -1, dtype=torch.long, device=device)
         candidate_uid = torch.full_like(candidate_index, -1)
@@ -723,18 +849,26 @@ class UniversalCardPolicyV4(nn.Module):
             else None
         )
 
+        card_memory = (
+            self.response_encoder(context.policy_context, context.encoded)
+            if self.config.lane_encoder else context.encoded.candidate_memory
+        )
+        spatial_memory = (
+            self.placement_encoder(batch, context.encoded)
+            if self.config.lane_encoder else context.encoded.spatial_memory
+        )
         decoder_base = self.decoder_initial(context.policy_context)
         decoder_context = self._decoder_context(decoder_base, context.encoded)
         active = act
         first_action_embedding = torch.zeros(batch_size, 128, dtype=dtype, device=device)
         second = torch.zeros(batch_size, dtype=torch.bool, device=device)
 
+        legal_candidates = initial_legal
         for step in range(config.max_micro_actions):
-            legal_candidates = shadow.candidate_mask()
             if validate and torch.any(active & ~legal_candidates.any(dim=-1)):
                 raise ValueError("active decoder step has no legal candidate")
             candidate_distribution = _distribution(
-                self.candidate_logits(decoder_context, context.encoded.candidate_memory),
+                self.candidate_logits(decoder_context, card_memory),
                 mask=legal_candidates,
                 temperature=action_temperature,
                 validate=validate,
@@ -747,12 +881,17 @@ class UniversalCardPolicyV4(nn.Module):
             )
             if validate and torch.any(active & ~legal_candidates.gather(1, selected_candidate[:, None])[:, 0]):
                 raise ValueError("stored candidate is illegal under shadow state")
-            selected_memory = self._selected_candidate_memory(context.encoded.candidate_memory, selected_candidate)
+            selected_memory = self._selected_candidate_memory(card_memory, selected_candidate)
             selected_mode = candidates.target_mode.gather(1, selected_candidate[:, None])[:, 0]
             location_logits, location_keys = self._location_logits(
-                decoder_context, selected_memory, context.encoded.spatial_memory
+                decoder_context, selected_memory, spatial_memory
             )
-            placement = shadow.selected_placement(selected_candidate)
+            if step == 0:
+                placement = candidates.placement.gather(
+                    1, selected_candidate[:, None, None, None].expand(-1, 1, config.board_height, config.board_width)
+                )[:, 0]
+            else:
+                placement = shadow.selected_placement(selected_candidate)
             location_distribution = _distribution(
                 location_logits.flatten(1), mask=placement.flatten(1),
                 temperature=action_temperature, validate=validate,
@@ -822,8 +961,10 @@ class UniversalCardPolicyV4(nn.Module):
                 first_action_embedding = selected_action_embedding
                 shadow.apply(active, selected_candidate, selected_target, selected_delay, step=step)
                 remaining_mask = shadow.candidate_mask()
-                remaining_summary = self.candidate_encoder.pool(context.encoded.candidate_memory, remaining_mask)
-                shadow_features = shadow.shadow_features(step=1)
+                legal_candidates = remaining_mask
+                pool = self.lane_encoder.pool if self.config.lane_encoder else self.candidate_encoder.pool
+                remaining_summary = pool(card_memory, remaining_mask)
+                shadow_features = shadow.shadow_features(step=1, legal=remaining_mask)
                 autoregressive = torch.cat((first_action_embedding, shadow_features, remaining_summary), dim=-1)
                 continue_distribution = _distribution(
                     self.continue_head(torch.cat((decoder_context, autoregressive), dim=-1)),
@@ -844,6 +985,10 @@ class UniversalCardPolicyV4(nn.Module):
                 continue_entropy = continue_distribution.entropy() * act
                 second = act & (continue_choice == 1)
                 active = second
+                if skip_unused_second and forced_actions is not None and not second.any():
+                    # 单动作专家批不计算第二次落点；仍保留继续出牌的监督和优化器的零梯度。
+                    continue_log_prob = continue_log_prob + self.decoder_step(autoregressive).sum(-1) * 0.0
+                    break
                 decoder_context = self._decoder_context(
                     decoder_base + self.decoder_step(autoregressive), context.encoded
                 )
@@ -1045,8 +1190,7 @@ class UniversalCardPolicyV4(nn.Module):
         candidates = batch.candidates
         batch_size = batch.batch_size
         device = context.policy_context.device
-        shadow = ShadowCandidateLegality(candidates, self.config)
-        initial_legal = shadow.candidate_mask()
+        initial_legal = ShadowCandidateLegality.initial_mask(candidates)
         gate_mask = torch.stack(
             (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
         )
@@ -1089,6 +1233,8 @@ class UniversalCardPolicyV4(nn.Module):
                 self.decoder_step,
                 self.continue_head,
             )
+            if self.config.lane_encoder:
+                decoder_modules += (self.placement_encoder, self.cell_bias, self.response_encoder)
             for module in decoder_modules:
                 for parameter in module.parameters():
                     if parameter.requires_grad:
@@ -1189,6 +1335,64 @@ class UniversalCardPolicyV4(nn.Module):
             action_mix=(self.ppo_action_mix if action_mix is None else action_mix),
         )
 
+    def imitation_context(
+        self, encoded: EncodedObservationV4, state: RecurrentPolicyStateV4, episode_start: Tensor, *, fused_lstm: bool,
+    ) -> tuple[PolicyContextV4, RecurrentPolicyStateV4]:
+        """仅由观测与初始状态递推，供专家似然和自主选牌共用。"""
+        native = training_core.training_ops
+        if native is None:
+            raise RuntimeError("批量模仿学习需要 C++ 训练核心")
+        time_steps, batch_size = episode_start.shape
+        expected_state = (batch_size, self.config.lstm_hidden_dim)
+        if state.hidden.shape != expected_state or state.cell.shape != expected_state:
+            raise ValueError("V4 recurrent state has the wrong shape")
+        core_input = self._core_input(encoded).reshape(time_steps, batch_size, -1)
+        if fused_lstm and not episode_start[1:].any():
+            hidden, h, c = native.recurrent_sequence(
+                core_input, state.hidden, state.cell, episode_start[0],
+                self.lstm_core.sequence_weights(), self.training,
+            )
+            final_hidden, final_cell = h[0], c[0]
+        else:
+            hidden, final_hidden, final_cell = native.recurrent_cells(
+                core_input, state.hidden, state.cell, episode_start,
+                *self.lstm_core.sequence_weights(),
+            )
+        hidden = hidden.flatten(0, 1)
+        context = self._policy_context(encoded, hidden, torch.zeros_like(hidden))
+        return context, RecurrentPolicyStateV4(hidden=final_hidden, cell=final_cell)
+
+    def evaluate_imitation_sequence(
+        self,
+        batch: UniversalSemanticBatchV4,
+        encoded: EncodedObservationV4,
+        state: RecurrentPolicyStateV4,
+        actions: ActionSequenceV4,
+        episode_start: Tensor,
+        *,
+        gate_temperature: float | None,
+        action_temperature: float | None,
+        continue_temperature: float | None,
+        validate: bool,
+        fused_lstm: bool = False,
+    ) -> PolicyOutputV4:
+        """按时间递推状态，在展平的 [T*B] 维度上计算专家动作。"""
+        context, final_state = self.imitation_context(encoded, state, episode_start, fused_lstm=fused_lstm)
+        output = self._decode(
+            batch, context, sample=False, forced_actions=actions,
+            gate_temperature=self.ppo_gate_temperature if gate_temperature is None else gate_temperature,
+            action_temperature=self.ppo_action_temperature if action_temperature is None else action_temperature,
+            continue_temperature=self.ppo_continue_temperature if continue_temperature is None else continue_temperature,
+            validate=validate,
+            action_mix=self.ppo_action_mix,
+            skip_wait_actions=True, skip_unused_second=fused_lstm and self.config.lane_encoder,
+        )
+        output.next_state = final_state
+        if self.training and self.config.anticipation:
+            # 标签在模型外构造。只从当前循环状态预测，不向策略回传后续观测。
+            output.anticipation_logits = self.anticipation_head(context.policy_context)
+        return output
+
     def evaluate_encoded_action_sequence(
         self,
         batch: UniversalSemanticBatchV4,
@@ -1236,21 +1440,19 @@ class UniversalCardPolicyV4(nn.Module):
         if validate and time_steps > 1 and torch.any(episode_start[1:]):
             raise ValueError("fused PPO sequence cannot contain mid-lane resets")
 
-        keep = (~episode_start[0]).unsqueeze(-1).to(state.hidden.dtype)
-        hidden = (state.hidden * keep).unsqueeze(0)
-        cell = (state.cell * keep).unsqueeze(0)
         core_input = self._core_input(encoded).reshape(time_steps, batch_size, -1)
-        recurrent, final_hidden, final_cell = torch._VF.lstm(  # type: ignore[attr-defined]
-            core_input,
-            (hidden, cell),
-            (self.lstm_core.weight_ih, self.lstm_core.weight_hh, self.lstm_core.bias_ih, self.lstm_core.bias_hh),
-            True,
-            1,
-            0.0,
-            self.training,
-            False,
-            False,
-        )
+        parameters = self.lstm_core.sequence_weights()
+        if training_core.training_ops is not None:
+            recurrent, final_hidden, final_cell = training_core.training_ops.recurrent_sequence(
+                core_input, state.hidden, state.cell, episode_start[0], parameters, self.training,
+            )
+        else:
+            keep = (~episode_start[0]).unsqueeze(-1).to(state.hidden.dtype)
+            hidden = (state.hidden * keep).unsqueeze(0)
+            cell = (state.cell * keep).unsqueeze(0)
+            recurrent, final_hidden, final_cell = torch._VF.lstm(  # type: ignore[attr-defined]
+                core_input, (hidden, cell), parameters, True, 1, 0.0, self.training, False, False,
+            )
         recurrent_flat = recurrent.flatten(0, 1)
         # The decoder needs each hidden state, but never the intermediate cell states.
         priv_vec = (

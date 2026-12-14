@@ -9,11 +9,42 @@ import uuid
 
 import torch
 
-from .config import UNIVERSAL_ACTION_VERSION, UNIVERSAL_OBSERVATION_VERSION, UNIVERSAL_POLICY_VERSION
+from .config import ModelConfigV4, UNIVERSAL_ACTION_VERSION, UNIVERSAL_OBSERVATION_VERSION, UNIVERSAL_POLICY_VERSION
 from .model import UniversalCardPolicyV4
 
 
 CHECKPOINT_SCHEMA_V4 = "universal-card-actor-critic-checkpoint.v4"
+
+
+def model_config_from_checkpoint_payload(payload: Mapping[str, Any]) -> ModelConfigV4:
+    """从 checkpoint 契约还原 ModelConfigV4，历史缺失字段回落到 dataclass 默认值。"""
+    if not isinstance(payload, Mapping) or payload.get("schema") != CHECKPOINT_SCHEMA_V4:
+        raise ValueError("unsupported V4 actor-critic checkpoint")
+    contract = payload.get("contract")
+    raw_cfg = contract.get("model_config") if isinstance(contract, Mapping) else None
+    if not isinstance(raw_cfg, Mapping):
+        raise ValueError("checkpoint model/catalog contract does not match")
+    known = {item.name: item for item in fields(ModelConfigV4)}
+    unknown = set(raw_cfg) - set(known)
+    if unknown:
+        raise ValueError(f"checkpoint model_config contains unsupported fields: {sorted(unknown)}")
+    resolved: dict[str, Any] = {}
+    for name, item in known.items():
+        if name in raw_cfg:
+            value = raw_cfg[name]
+            if name == "delay_offset_ms" and isinstance(value, list):
+                value = tuple(value)
+            resolved[name] = value
+        elif item.default is not MISSING:
+            resolved[name] = item.default
+        else:
+            raise ValueError(f"checkpoint model_config missing required field: {name}")
+    return ModelConfigV4(**resolved)
+
+
+def load_checkpoint_model_config(path: str | Path) -> ModelConfigV4:
+    payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+    return model_config_from_checkpoint_payload(payload)
 
 
 def _catalog_ids(model: UniversalCardPolicyV4) -> dict[str, str]:
@@ -95,12 +126,14 @@ def load_actor_critic_checkpoint(
     grad_scaler: object | None = None,
     map_location: torch.device | str | None = None,
     restore_rng: bool = False,
+    payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load a strict checkpoint after verifying V4 and catalog identities."""
 
-    payload = torch.load(Path(path), map_location=map_location, weights_only=False)
-    if not isinstance(payload, dict) or payload.get("schema") != CHECKPOINT_SCHEMA_V4:
+    loaded = torch.load(Path(path), map_location=map_location, weights_only=False) if payload is None else payload
+    if not isinstance(loaded, dict) or loaded.get("schema") != CHECKPOINT_SCHEMA_V4:
         raise ValueError("unsupported V4 actor-critic checkpoint")
+    payload = loaded
     contract = payload.get("contract")
     expected_contract = checkpoint_contract(model)
     migrated_critic = False

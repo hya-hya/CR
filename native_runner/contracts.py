@@ -388,10 +388,6 @@ def _optional_contract(contract: type, value: Any) -> Any:
     return None if value is None else contract.from_mapping(value)
 
 
-def _contract_sequence(contract: type, values: Iterable[Any]) -> tuple:
-    return tuple(contract.from_mapping(value) for value in values)
-
-
 def _set_provenance(instance: Any, name: str, required: Iterable[str], label: str) -> None:
     object.__setattr__(instance, name, _semantic_provenance(getattr(instance, name), required, label=label))
 

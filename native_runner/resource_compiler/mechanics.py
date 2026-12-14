@@ -858,37 +858,6 @@ def _contextualize(
     )
 
 
-def _root_closure(
-    root: str,
-    *,
-    static_logic: StaticCardLogicCatalogV1,
-    references: Mapping[str, Sequence[Mapping[str, Any]]],
-    include_ability: bool,
-) -> frozenset[str]:
-    if root not in static_logic.nodes:
-        return frozenset()
-    seen = {root}
-    queue = [root]
-    for source in queue:
-        for reference in references.get(source, ()):
-            if str(reference.get("status")) != "resolved":
-                continue
-            if str(reference.get("edge_role")) not in {"control", "resource"}:
-                continue
-            path = str(reference.get("field_path") or "")
-            lowered = path.lower()
-            if lowered.startswith("ignorebuff"):
-                continue
-            if not include_ability and (lowered in {"ability", "heroability"} or lowered.startswith("evolvedspells")):
-                continue
-            for raw_target in reference.get("target_node_ids", ()):
-                target = str(raw_target)
-                if target in static_logic.nodes and target not in seen:
-                    seen.add(target)
-                    queue.append(target)
-    return frozenset(seen)
-
-
 def _mechanic_numeric(record: Mapping[str, Any]) -> tuple[float, ...]:
     """Project one record without combining unlike native quantities.
 
@@ -1051,20 +1020,6 @@ def _damage_stage_operations(
     return tuple(operations)
 
 
-def _timed_damage_prefix(record: Mapping[str, Any]) -> tuple[float, ...]:
-    values = tuple(record.get(name) for name in ("Damage", "VariableDamage2", "VariableDamage3"))
-    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
-        return ()
-    if not all(
-        isinstance(record.get(name), (int, float))
-        and not isinstance(record.get(name), bool)
-        and float(record[name]) > 0
-        for name in ("VariableDamageTime1", "VariableDamageTime2")
-    ):
-        return ()
-    return tuple(float(value) for value in values)
-
-
 def _record_rarity(
     node_id: str, *, static_logic: StaticCardLogicCatalogV1, references: Mapping[str, Sequence[Mapping[str, Any]]]
 ) -> str | None:
@@ -1089,29 +1044,6 @@ def _record_rarity(
             return None
         current = bases[0]
     return None
-
-
-def _spawn_numeric(record: Mapping[str, Any], field_path: str) -> tuple[float, ...]:
-    result = list(_mechanic_numeric(record))
-    count_field = {
-        "SummonCharacter": "SummonNumber",
-        "SummonCharacterSecond": "SummonCharacterSecondCount",
-        "SummonCharactersList": None,
-        "DeathSpawnCharacter": "DeathSpawnCount",
-        "DeathSpawnCharacter2": "DeathSpawnCount2",
-        "SpawnCharacter": "SpawnCharacterCount",
-        "SpawnCharacterWithDeploy": "SpawnCharacterCount",
-        "ActivationSpawnCharacter": "SpawnCharacterCount",
-    }.get(field_path, "")
-    if count_field == "":
-        return tuple(result)
-    if count_field is None:
-        result[0] = 0.1
-    else:
-        value = record.get(count_field)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            result[0] = float(value) / 10.0
-    return tuple(result)
 
 
 def _node_tags(node_id: str, record: Mapping[str, Any], *, root_namespace: str | None = None) -> set[str]:
@@ -1203,27 +1135,6 @@ def _target_for_application(application_kind: str) -> str:
     if application_kind in {"idle_lifecycle_buff", "pending_ability_buff"}:
         return "self"
     return "native_selected_targets"
-
-
-def _reference_owner(record: Mapping[str, Any], field_path: str) -> tuple[Mapping[str, Any], str, int | None] | None:
-    owner: Any = record
-    tokens = _path_tokens(field_path)
-    if not tokens:
-        return None
-    for name, index in tokens[:-1]:
-        if not isinstance(owner, Mapping):
-            return None
-        value = owner.get(name)
-        if index is not None:
-            if (
-                not isinstance(value, Sequence)
-                or isinstance(value, (str, bytes, bytearray))
-                or not 0 <= index < len(value)
-            ):
-                return None
-            value = value[index]
-        owner = value
-    return (owner, *tokens[-1]) if isinstance(owner, Mapping) else None
 
 
 def _reference_numeric(record: Mapping[str, Any], field_path: str, leaf: str) -> tuple[float, ...]:

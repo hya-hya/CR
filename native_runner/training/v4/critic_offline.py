@@ -35,8 +35,13 @@ import time
 
 import torch
 
+from . import training_core
 from .cache import load_il_cache_shard
-from .checkpoint import load_actor_critic_checkpoint, save_actor_critic_checkpoint
+from .checkpoint import (
+    load_actor_critic_checkpoint,
+    model_config_from_checkpoint_payload,
+    save_actor_critic_checkpoint,
+)
 from .factory import build_production_model_v4
 
 
@@ -51,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--train-priv-encoder", action="store_true",
                    help="同时训 priv_encoder（expert 缓存无对手真手牌时无意义）")
+    training_core.add_training_core_argument(p)
     return p
 
 
@@ -82,16 +88,20 @@ def _sequence_win_loss(model, sequence, target: float, *, device, autocast_dtype
             state = ctx.next_state
     logits = torch.stack(win_logits)                      # [T,B]
     labels = torch.full_like(logits, float(target))
-    per_frame = torch.nn.functional.binary_cross_entropy_with_logits(
-        logits, labels, reduction="none")
     n_valid = int(valid.sum())
     if n_valid <= 0:
         return None, 0
+    if training_core.training_ops is not None:
+        loss_sum = training_core.training_ops.win_loss_sum(logits, labels, valid.to(logits.dtype))
+        return loss_sum / n_valid, n_valid
+    per_frame = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits, labels, reduction="none")
     return (per_frame * valid.to(per_frame.dtype)).sum() / n_valid, n_valid
 
 
 def main(argv=None) -> int:
     args = _build_parser().parse_args(argv)
+    training_core.configure_training_core(args.training_core)
     device = torch.device(args.device)
     rng = random.Random(args.seed)
     autocast_dtype = torch.bfloat16
@@ -106,10 +116,14 @@ def main(argv=None) -> int:
         raise ValueError("manifest has no critic-eligible expert rows")
     print({"event": "critic_offline_start", "rows": len(rows),
            "wins": sum(1 for r in rows if r["outcome"] == "win"),
+           "training_core": args.training_core,
            "checkpoint": str(args.checkpoint)}, flush=True)
 
-    model = build_production_model_v4(device=device, critic_privileged=True)
-    payload = load_actor_critic_checkpoint(args.checkpoint, model, map_location=device)
+    raw_payload = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    model = build_production_model_v4(
+        device=device, config=model_config_from_checkpoint_payload(raw_payload), critic_privileged=True,
+    )
+    payload = load_actor_critic_checkpoint(args.checkpoint, model, map_location=device, payload=raw_payload)
     model.eval()                       # trunk 不进训练态（BN/dropout 保持一致）
     for name, p in model.named_parameters():
         p.requires_grad_(name.startswith("win_head")

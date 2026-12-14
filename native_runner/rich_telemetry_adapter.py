@@ -883,12 +883,6 @@ def _validate_field_provenance(rich: Mapping[str, Any]) -> None:
     _status_record(capabilities, "impact", "unavailable", label="rich.capabilities")
 
 
-def _combat_optional_integer(value: object, label: str, *, minimum: int = 0, maximum: int | None = None) -> int | None:
-    if value is None:
-        return None
-    return _integer(value, label, minimum=minimum, maximum=maximum)
-
-
 def _combat_point(value: object, label: str) -> tuple[int, int] | None:
     if value is None:
         return None

@@ -10,8 +10,9 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
+from . import training_core
 from .learning import RecurrentEvaluationV4
-from .tensors import ActionSequenceV4, GATE_ACT, UniversalSemanticBatchV4, concatenate_tensor_records
+from .tensors import TimeMajorRecords, ActionSequenceV4, GATE_ACT, UniversalSemanticBatchV4, concatenate_tensor_records
 
 
 DEFAULT_IL_GATE_ACT_WEIGHT = 8.0
@@ -23,8 +24,8 @@ IL_TIME_FIELDS = ("episode_start", "valid_mask", "returns", "gate_loss_mask", "v
 class ILSequenceV4:
     """One natural-time sequence (or a chronological batch of sequences)."""
 
-    observations: tuple[UniversalSemanticBatchV4, ...]
-    actions: tuple[ActionSequenceV4, ...]
+    observations: Sequence[UniversalSemanticBatchV4]
+    actions: Sequence[ActionSequenceV4]
     episode_start: Tensor
     valid_mask: Tensor
     returns: Tensor
@@ -39,14 +40,24 @@ class ILSequenceV4:
 
     @property
     def batch_size(self) -> int:
+        if isinstance(self.observations, TimeMajorRecords):
+            return self.observations.batch_size
         return self.observations[0].batch_size if self.observations else 0
+
+    def action_tensor(self, name: str) -> Tensor:
+        if isinstance(self.actions, TimeMajorRecords):
+            return getattr(self.actions.flat, name).unflatten(0, (self.time_steps, self.batch_size))
+        return torch.stack([getattr(item, name) for item in self.actions])
 
     def validate(self) -> None:
         time_steps = self.time_steps
         if time_steps == 0 or len(self.actions) != time_steps:
             raise ValueError("IL observations/actions need the same nonzero length")
         batch_size = self.batch_size
-        if any(item.batch_size != batch_size for item in self.observations):
+        if isinstance(self.observations, TimeMajorRecords):
+            if self.observations.flat.batch_size != time_steps * batch_size:
+                raise ValueError("扁平观测数量与时间和批量不符")
+        elif any(item.batch_size != batch_size for item in self.observations):
             raise ValueError("IL observation batch size changed within a sequence")
         shape = (time_steps, batch_size)
         for value, label in ((self.episode_start, "episode_start"), (self.valid_mask, "valid_mask")):
@@ -62,6 +73,10 @@ class ILSequenceV4:
             raise ValueError("IL returns must be floating [T,B]")
         if not torch.isfinite(self.returns).all():
             raise ValueError("IL returns must be finite")
+        if isinstance(self.actions, TimeMajorRecords):
+            if self.actions.batch_size != batch_size or self.actions.flat.gate.shape != (time_steps * batch_size,):
+                raise ValueError("扁平动作数量与时间和批量不符")
+            return
         for action in self.actions:
             if tuple(action.gate.shape) != (batch_size,):
                 raise ValueError("IL action batch size changed within a sequence")
@@ -100,7 +115,9 @@ def _collate_il_sequences(sequences: Sequence[ILSequenceV4], *, pad: bool) -> IL
         time_tensors[name] = torch.cat(padded, dim=1)
 
     records = {
-        name: tuple(
+        name: TimeMajorRecords.join([getattr(sequence, name) for sequence in sequences])
+        if not pad and all(isinstance(getattr(sequence, name), TimeMajorRecords) for sequence in sequences)
+        else tuple(
             concatenate_tensor_records(
                 tuple(getattr(sequence, name)[min(step, sequence.time_steps - 1)] for sequence in sequences)
             )
@@ -226,6 +243,19 @@ def _delay_neighbor_smoothed_nll(
     return -(target_weights * log_probs).sum(dim=-1)
 
 
+def _prior_adjusted_gate_log_prob(log_prob: Tensor, gates: Tensor, act_weight: float) -> Tensor:
+    """加权训练时补偿先验偏移，原始门概率仍对应出牌频率。"""
+    if not math.isfinite(act_weight) or act_weight < 1.0:
+        raise ValueError("gate prior correction requires an ACT weight of at least one")
+    if act_weight == 1.0:
+        return log_prob
+    selected = log_prob.float() if log_prob.dtype in (torch.float16, torch.bfloat16) else log_prob
+    act = gates == GATE_ACT
+    act_probability = torch.where(act, selected.exp(), -selected.expm1())
+    normalization = torch.log1p(act_probability * (act_weight - 1.0))
+    return selected + act.to(selected.dtype) * math.log(act_weight) - normalization
+
+
 def imitation_loss(
     sequence: ILSequenceV4,
     evaluation: RecurrentEvaluationV4,
@@ -234,6 +264,8 @@ def imitation_loss(
     value_loss: str = "huber",
     gate_act_weight: float = DEFAULT_IL_GATE_ACT_WEIGHT,
     delay_neighbor_weight: float = DEFAULT_IL_DELAY_NEIGHBOR_WEIGHT,
+    trusted_actions_only: bool = False,
+    gate_prior_correction: bool = False,
 ) -> ILLossV4:
     """Normalize every action head by its own valid expert population."""
 
@@ -243,19 +275,56 @@ def imitation_loss(
     if tuple(evaluation.value.shape) != (time_steps, batch_size):
         raise ValueError("IL evaluation has the wrong [T,B] shape")
     components = evaluation.components
-    max_micro_actions = sequence.actions[0].candidate_index.shape[1]
-    micro_counts = torch.stack([item.micro_action_count for item in sequence.actions])
+    actions = sequence.actions
+    max_micro_actions = (actions.flat if isinstance(actions, TimeMajorRecords) else actions[0]).candidate_index.shape[1]
+    micro_counts = sequence.action_tensor("micro_action_count")
+    target_cells = sequence.action_tensor("target_cell")
+    delay_bins = sequence.action_tensor("delay_offset_bin")
+    gates = sequence.action_tensor("gate")
+    gate_log_prob = components.gate_log_prob
+    if gate_prior_correction:
+        gate_log_prob = _prior_adjusted_gate_log_prob(gate_log_prob, gates, gate_act_weight)
+    gate_mask = sequence.valid_mask if sequence.gate_loss_mask is None else sequence.gate_loss_mask
+    action_mask = gate_mask if trusted_actions_only else sequence.valid_mask
+    value_mask = sequence.valid_mask if sequence.value_loss_mask is None else sequence.value_loss_mask
+    if training_core.training_ops is not None:
+        if value_loss not in ("huber", "mse"):
+            raise ValueError("value_loss must be 'huber' or 'mse'")
+        if not math.isfinite(gate_act_weight) or gate_act_weight <= 0.0:
+            raise ValueError("gate ACT weight must be finite and positive")
+        if not math.isfinite(delay_neighbor_weight) or not 0.0 <= delay_neighbor_weight <= 1.0 / 3.0:
+            raise ValueError("delay neighbor weight must be finite and in [0, 1/3]")
+        return ILLossV4(*training_core.training_ops.imitation_objective(
+            gate_log_prob,
+            components.candidate_log_prob,
+            components.target_log_prob,
+            components.delay_offset_log_probs,
+            components.delay_offset_legal_mask,
+            components.continue_log_prob,
+            evaluation.value,
+            sequence.returns,
+            micro_counts,
+            target_cells,
+            delay_bins,
+            gates,
+            action_mask,
+            gate_mask,
+            value_mask,
+            [getattr(actual_weights, item.name) for item in fields(actual_weights)],
+            max_micro_actions,
+            GATE_ACT,
+            gate_act_weight,
+            delay_neighbor_weight,
+            value_loss == "huber",
+        ))
+
     micro_mask = (
         torch.arange(max_micro_actions, device=micro_counts.device)[None, None, :] < micro_counts[:, :, None]
-    ) & sequence.valid_mask[:, :, None]
-    target_cells = torch.stack([item.target_cell for item in sequence.actions])
-    delay_bins = torch.stack([item.delay_offset_bin for item in sequence.actions])
+    ) & action_mask[:, :, None]
     grid_mask = micro_mask & (target_cells >= 0)
-    gates = torch.stack([item.gate for item in sequence.actions])
-    act_mask = sequence.valid_mask & (gates == GATE_ACT)
-    gate_mask = sequence.valid_mask if sequence.gate_loss_mask is None else sequence.gate_loss_mask
+    act_mask = action_mask & (gates == GATE_ACT)
 
-    gate, gate_count = _masked_gate_mean(-components.gate_log_prob, gate_mask, gates, act_weight=gate_act_weight)
+    gate, gate_count = _masked_gate_mean(-gate_log_prob, gate_mask, gates, act_weight=gate_act_weight)
     candidate, candidate_count = _masked_mean(-components.candidate_log_prob, micro_mask)
     target, target_count = _masked_mean(-components.target_log_prob, grid_mask)
     delay, delay_count = _masked_mean(
@@ -276,9 +345,7 @@ def imitation_loss(
         raw_value_loss = (evaluation.value - sequence.returns.to(evaluation.value.dtype)).square()
     else:
         raise ValueError("value_loss must be 'huber' or 'mse'")
-    value, value_count = _masked_mean(
-        raw_value_loss, (sequence.valid_mask if sequence.value_loss_mask is None else sequence.value_loss_mask)
-    )
+    value, value_count = _masked_mean(raw_value_loss, value_mask)
 
     total = (
         actual_weights.gate * gate

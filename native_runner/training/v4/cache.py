@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import struct
-from typing import TYPE_CHECKING, Mapping, Sequence, TypeVar, get_type_hints
+from typing import TYPE_CHECKING, Mapping, Sequence, TypeVar, cast, get_type_hints
 
 import torch
 from torch import Tensor
 
 from .imitation import ILSequenceV4, IL_TIME_FIELDS, collate_il_sequences
-from .tensors import ActionSequenceV4, TARGET_GRID, TensorRecordV4, UniversalSemanticBatchV4, concatenate_tensor_records
+from .tensors import TimeMajorRecords, ActionSequenceV4, TARGET_GRID, TensorRecordV4, UniversalSemanticBatchV4, concatenate_tensor_records
 
 if TYPE_CHECKING:
     ReplayProductionResultV4 = object
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 IL_CACHE_SHARD_SCHEMA = "v4-il-model-input-cache-shard.v1"
 IL_CACHE_SUMMARY_SCHEMA = "v4-il-model-input-cache-summary.v1"
 IL_CACHE_INDEX_SCHEMA = "v4-il-model-input-cache-index.v1"
+_MEMFD_MIN_BYTES = 64 << 20
 _CONTAINER_MAGIC = b"CRILC001"
 _CONTAINER_HEADER = struct.Struct("<8sQ")
 _LEGACY_CONSERVATIVE_POCKET_BATTLE_ENV_SHA256 = "abd2f41522420f27e3810fcaba28cc666e3d52ebc8b4219d924d8d9d6b660de5"
@@ -280,6 +282,12 @@ def _restore_dynamic_observation(
 def _pad_sequence_dynamic_observations(
     sequence: ILSequenceV4, *, active_effect_count: int, relation_edge_count: int, candidate_count: int
 ) -> ILSequenceV4:
+    if isinstance(sequence.observations, TimeMajorRecords):
+        padded = _pad_dynamic_observation(
+            sequence.observations.flat, active_effect_count=active_effect_count,
+            relation_edge_count=relation_edge_count, candidate_count=candidate_count,
+        )
+        return replace(sequence, observations=replace(sequence.observations, flat=padded))
     return replace(
         sequence,
         observations=tuple(
@@ -626,6 +634,15 @@ class ILCacheShardV1:
             natural_time=descriptor.natural_time,
         )
 
+    def stage(self, device: torch.device) -> ILCacheShardV1:
+        """只搬运训练用张量，保留缓存存储精度、原始描述符和主机上的审计信息。"""
+        staged = copy(self)
+        staged.observations = self.observations.to(device, non_blocking=True)
+        staged.actions = self.actions.to(device, non_blocking=True)
+        for name in IL_TIME_FIELDS:
+            setattr(staged, name, getattr(self, name).to(device, non_blocking=True))
+        return staged
+
     def load_batch(
         self,
         references: Sequence[ILCacheChunkRefV1],
@@ -633,6 +650,7 @@ class ILCacheShardV1:
         time_steps: int,
         device: torch.device | str | None = None,
         model_float_dtype: torch.dtype = torch.float32,
+        flat: bool = False,
     ) -> LoadedILBatchV1:
         """Materialize one time-major recurrent batch with one tensor gather."""
 
@@ -660,9 +678,14 @@ class ILCacheShardV1:
         local_steps = torch.minimum(steps, available - 1)
         indices = (bases[None, :] + local_steps).reshape(-1)
         padding_mask = steps < available
+        source = self.observations.match_scalars.device
+        if source.type != "cpu":
+            indices = indices.to(source, non_blocking=True)
+            padding_mask = padding_mask.to(source, non_blocking=True)
 
         observations = self.observations.index_select(indices)
         actions = self.actions.index_select(indices)
+        non_blocking = device is not None and torch.device(device).type == "cuda"
         time_tensors = {}
         for name in IL_TIME_FIELDS:
             value = getattr(self, name).index_select(0, indices).reshape(time_steps, batch_size)
@@ -673,14 +696,20 @@ class ILCacheShardV1:
                 getattr(item, f"{name}_present") for item in selected_descriptors
             ):
                 value = None
-            time_tensors[name] = value if device is None or value is None else value.to(device)
+            time_tensors[name] = value if device is None or value is None else value.to(device, non_blocking=non_blocking)
         if device is not None:
-            observations = observations.to_model_input(device, float_dtype=model_float_dtype)
-            actions = actions.to(device)
+            observations = observations.to_model_input(
+                device, float_dtype=model_float_dtype, non_blocking=non_blocking,
+            )
+            actions = actions.to(device, non_blocking=non_blocking)
 
         sequence = ILSequenceV4(
-            observations=tuple(observations.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)),
-            actions=tuple(actions.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)),
+            observations=TimeMajorRecords(observations, time_steps, batch_size) if flat else tuple(
+                observations.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)
+            ),
+            actions=TimeMajorRecords(actions, time_steps, batch_size) if flat else tuple(
+                actions.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)
+            ),
             **time_tensors,
             sequence_id="+".join(item.sequence_id for item in selected_descriptors),
             natural_time=all(item.natural_time for item in selected_descriptors),
@@ -688,12 +717,34 @@ class ILCacheShardV1:
         return LoadedILBatchV1(sequence=sequence, owner_frames=sum(valid_steps))
 
 
+def _load_tensor_payload(container: bytes, offset: int) -> dict[str, Tensor]:
+    """大分片走匿名内存文件，避免在持有解释器锁时复制整段字节。"""
+    from safetensors.torch import load, load_file
+
+    if len(container) - offset >= _MEMFD_MIN_BYTES and hasattr(os, "memfd_create") and Path("/proc/self/fd").is_dir():
+        try:
+            fd = os.memfd_create("il-shard")
+        except OSError:
+            # 部分容器禁止创建匿名内存文件，仍可走原有反序列化路径。
+            pass
+        else:
+            with os.fdopen(fd, "wb", buffering=0) as stream:
+                payload = memoryview(container)[offset:]
+                while payload:
+                    written = stream.write(payload)
+                    if not written:
+                        raise OSError("分片写入匿名内存文件失败")
+                    payload = payload[written:]
+                # 张量持有映射，关闭文件描述符后仍然有效。
+                return load_file(f"/proc/self/fd/{fd}", device="cpu")
+    return load(container[offset:])
+
+
 def load_il_cache_shard(summary_path: str | Path, *, verify: bool = True) -> ILCacheShardV1:
     """Verify, decompress, and load one shard into CPU memory."""
 
     try:
         import zstandard
-        from safetensors.torch import load as load_safetensors
     except ImportError as error:
         raise RuntimeError("V4 IL caching requires safetensors and zstandard") from error
 
@@ -726,7 +777,7 @@ def load_il_cache_shard(summary_path: str | Path, *, verify: bool = True) -> ILC
     manifest = json.loads(container[manifest_start:manifest_end])
     if not isinstance(manifest, dict) or manifest.get("schema") != IL_CACHE_SHARD_SCHEMA:
         raise ValueError("unsupported V4 IL cache shard")
-    tensors = load_safetensors(container[manifest_end:])
+    tensors = _load_tensor_payload(container, manifest_end)
     return ILCacheShardV1(path=data_path, manifest=manifest, tensors=tensors, summary=summary)
 
 
@@ -802,14 +853,39 @@ def collate_loaded_il_batches(
     time_steps = batches[0].sequence.time_steps
     if any(batch.sequence.time_steps != time_steps for batch in batches):
         raise ValueError("cross-shard IL batches must have equal time lengths")
-    capacities = {
-        count_name: max(int(getattr(batch.sequence.observations[0], name).mask.shape[1]) for batch in batches)
-        for name, count_name in _DYNAMIC_COUNTS.items()
-    }
-    padded = tuple(_pad_sequence_dynamic_observations(batch.sequence, **capacities) for batch in batches)
-    sequence = collate_il_sequences(padded)
+    if len(batches) == 1:
+        sequence = batches[0].sequence
+        sequence.validate()
+    else:
+        capacities = {
+            count_name: max(int(getattr(batch.sequence.observations[0], name).mask.shape[1]) for batch in batches)
+            for name, count_name in _DYNAMIC_COUNTS.items()
+        }
+        padded = tuple(_pad_sequence_dynamic_observations(batch.sequence, **capacities) for batch in batches)
+        sequence = collate_il_sequences(padded)
     if device is not None:
-        sequence = sequence.to(device)
+        # 缓存各步容量已经对齐，合并后每个字段只拷贝一次。
+        non_blocking = torch.device(device).type == "cuda"
+        batch_size = sequence.batch_size
+        if isinstance(sequence.observations, TimeMajorRecords) and isinstance(sequence.actions, TimeMajorRecords):
+            observations = replace(sequence.observations, flat=sequence.observations.flat.to_model_input(
+                device, non_blocking=non_blocking,
+            ))
+            actions = replace(sequence.actions, flat=sequence.actions.flat.to(device, non_blocking=non_blocking))
+        else:
+            obs = cast(UniversalSemanticBatchV4, concatenate_tensor_records(sequence.observations))
+            obs = obs.to_model_input(device, non_blocking=non_blocking)
+            act = cast(ActionSequenceV4, concatenate_tensor_records(sequence.actions)).to(device, non_blocking=non_blocking)
+            observations = tuple(obs.narrow_batch(step * batch_size, batch_size) for step in range(time_steps))
+            actions = tuple(act.narrow_batch(step * batch_size, batch_size) for step in range(time_steps))
+        sequence = replace(
+            sequence, observations=observations, actions=actions,
+            **{
+                name: value.to(device, non_blocking=non_blocking)
+                for name in IL_TIME_FIELDS
+                if (value := getattr(sequence, name)) is not None
+            },
+        )
     return LoadedILBatchV1(sequence=sequence, owner_frames=sum(batch.owner_frames for batch in batches))
 
 

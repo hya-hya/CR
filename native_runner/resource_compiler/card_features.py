@@ -330,21 +330,6 @@ def _carrier_number(
     )
 
 
-def _first_numeric_carrier(sources: Sequence[_NumericSource], *keys: str) -> _CarrierNumber | None:
-    lowered = {key.lower() for key in keys}
-    source_index = {source.node_id: source for source in sources}
-    for source in sources:
-        for key, value in source.record.items():
-            if str(key).lower() not in lowered:
-                continue
-            if str(key).lower() not in source.scaling_fields:
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                continue
-            return _carrier_number(source, source_index, str(key), value)
-    return None
-
-
 def _numeric_carriers(sources: Sequence[_NumericSource], *keys: str) -> tuple[_CarrierNumber, ...]:
     lowered = {key.lower() for key in keys}
     source_index = {source.node_id: source for source in sources}

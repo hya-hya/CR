@@ -468,6 +468,10 @@ class UniversalObservationTensorizerV4:
             previous.action_mask[0, step] = True
         self._previous_action = previous
 
+    def record_wait(self) -> None:
+        """把未提交的决策记为等待，供下一拍使用。"""
+        self._previous_action = self._empty_previous_action()
+
     def _owner_type(self, owner: int | None) -> int:
         if owner is None:
             return OWNER_NEUTRAL

@@ -166,6 +166,18 @@ def cell_to_world(cell: Sequence[int]) -> tuple[int, int]:
     return x * CELL_UNITS + CELL_UNITS // 2, y * CELL_UNITS + CELL_UNITS // 2
 
 
+def grid_target_to_world(
+    cell: Sequence[int], subcell_offset: tuple[float, float] | None = None, *, rotate: bool = False,
+) -> tuple[int, int]:
+    x, y = cell_to_world(cell)
+    if subcell_offset is not None:
+        x += round(subcell_offset[0] * CELL_UNITS)
+        y += round(subcell_offset[1] * CELL_UNITS)
+    if rotate:
+        x, y = WORLD_WIDTH - x, WORLD_HEIGHT - y
+    return min(max(x, 0), WORLD_WIDTH - 1), min(max(y, 0), WORLD_HEIGHT - 1)
+
+
 def world_to_cell(x: int, y: int, *, clamp: bool = False) -> tuple[int, int]:
     """Convert native world coordinates to an ``(x, y)`` coarse cell."""
 

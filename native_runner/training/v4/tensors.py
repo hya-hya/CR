@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
-from typing import Self
+from dataclasses import dataclass, fields, is_dataclass, replace
+from typing import Self, Sequence, TypeVar, overload
 
 import torch
 from torch import Tensor
 
+from . import training_core
 from .config import ModelConfigV4
 from .mechanics import ACTIVE_EFFECT_RUNTIME_FEATURE_NAMES
 
@@ -34,28 +35,38 @@ def _map_tensors(value: object, transform: object) -> object:
     return value
 
 
-def _cat_records(values: tuple[object, ...]) -> object:
+def _cat_records(values: tuple[object, ...], time_steps: int | None = None) -> object:
     first = values[0]
     if isinstance(first, Tensor):
         if not all(isinstance(item, Tensor) for item in values):
             raise TypeError("cannot concatenate mixed tensor/non-tensor fields")
+        if time_steps is not None:
+            # 同一拍的各分片必须相邻，直接拼接首维会打乱时间与轨迹的对应关系。
+            blocks = tuple(item.unflatten(0, (time_steps, item.shape[0] // time_steps)) for item in values)
+            return torch.cat(blocks, dim=1).flatten(0, 1)
         return torch.cat(values, dim=0)  # type: ignore[arg-type]
     if is_dataclass(first):
         if not all(type(item) is type(first) for item in values):
             raise TypeError("cannot concatenate different V4 record types")
         return type(first)(
-            **{item.name: _cat_records(tuple(getattr(value, item.name) for value in values)) for item in fields(first)}
+            **{item.name: _cat_records(tuple(getattr(value, item.name) for value in values), time_steps) for item in fields(first)}
         )
     if not all(item == first for item in values[1:]):
         raise ValueError("non-tensor V4 record fields differ")
     return first
 
 
-def _cat_padded_records(values: tuple[object, ...], padding_value: int = 0) -> object:
+def _cat_padded_records(
+    values: tuple[object, ...], padding_value: int = 0, indices: Tensor | None = None,
+) -> object:
     first = values[0]
     if isinstance(first, Tensor):
         if not all(isinstance(item, Tensor) for item in values):
             raise TypeError("cannot concatenate mixed tensor/non-tensor fields")
+        if training_core.training_ops is not None:
+            return training_core.training_ops.concatenate_padded(values, indices, padding_value)
+        if indices is not None:
+            values = tuple(item.index_select(0, indices.to(item.device)) for item in values)
         ranks = {item.ndim for item in values}
         if len(ranks) != 1:
             raise ValueError("cannot pad tensors with different ranks")
@@ -76,7 +87,7 @@ def _cat_padded_records(values: tuple[object, ...], padding_value: int = 0) -> o
         return type(first)(
             **{
                 item.name: _cat_padded_records(
-                    tuple(getattr(value, item.name) for value in values), tensor_padding_value(first, item.name)
+                    tuple(getattr(value, item.name) for value in values), tensor_padding_value(first, item.name), indices,
                 )
                 for item in fields(first)
             }
@@ -94,19 +105,21 @@ def concatenate_tensor_records(values: tuple[TensorRecordV4, ...]) -> TensorReco
     return _cat_records(values)  # type: ignore[return-value]
 
 
-def concatenate_padded_tensor_records(values: tuple[TensorRecordV4, ...]) -> TensorRecordV4:
+def concatenate_padded_tensor_records(
+    values: tuple[TensorRecordV4, ...], *, indices: Tensor | None = None,
+) -> TensorRecordV4:
     """Concatenate records using canonical padding for new masked dimensions."""
 
     if not values:
         raise ValueError("at least one V4 record is required")
-    return _cat_padded_records(values)  # type: ignore[return-value]
+    return _cat_padded_records(values, indices=indices)  # type: ignore[return-value]
 
 
 class TensorRecordV4:
     """Recursive device/detach helpers shared by nested V4 records."""
 
-    def to(self, device: torch.device | str) -> Self:
-        return _map_tensors(self, lambda item: item.to(device))  # type: ignore[return-value]
+    def to(self, device: torch.device | str, *, non_blocking: bool = False) -> Self:
+        return _map_tensors(self, lambda item: item.to(device, non_blocking=non_blocking))  # type: ignore[return-value]
 
     def detach(self) -> Self:
         return _map_tensors(self, Tensor.detach)  # type: ignore[return-value]
@@ -130,7 +143,9 @@ class TensorRecordV4:
 
         return _map_tensors(self, move)  # type: ignore[return-value]
 
-    def to_model_input(self, device: torch.device | str, *, float_dtype: torch.dtype = torch.float32) -> Self:
+    def to_model_input(
+        self, device: torch.device | str, *, float_dtype: torch.dtype = torch.float32, non_blocking: bool = False,
+    ) -> Self:
         """Restore packed floating inputs to the model's compute dtype."""
 
         if not float_dtype.is_floating_point:
@@ -138,7 +153,7 @@ class TensorRecordV4:
 
         def move(item: Tensor) -> Tensor:
             dtype = float_dtype if item.is_floating_point() else None
-            return item.to(device=device, dtype=dtype)
+            return item.to(device=device, dtype=dtype, non_blocking=non_blocking)
 
         return _map_tensors(self, move)  # type: ignore[return-value]
 
@@ -157,6 +172,50 @@ class TensorRecordV4:
             return item.narrow(0, start, length)
 
         return _map_tensors(self, narrow)  # type: ignore[return-value]
+
+
+_Record = TypeVar("_Record", bound=TensorRecordV4)
+
+
+@dataclass(frozen=True, slots=True)
+class TimeMajorRecords(Sequence[_Record]):
+    """保留缓存一次取出的 [T*B,...]，仅逐拍访问时生成切片。"""
+
+    flat: _Record
+    time_steps: int
+    batch_size: int
+
+    @classmethod
+    def join(cls, parts: Sequence[Self]) -> Self:
+        """沿批量维合并等长时间块，保留扁平存储。"""
+        if not parts or any(part.time_steps != parts[0].time_steps for part in parts):
+            raise ValueError("合并需要非空、等长的时间块")
+        steps = parts[0].time_steps
+        flat = _cat_records(tuple(part.flat for part in parts), steps)
+        return cls(flat, steps, sum(part.batch_size for part in parts))
+
+    def __post_init__(self) -> None:
+        if self.time_steps <= 0 or self.batch_size <= 0:
+            raise ValueError("时间步和批量必须为正")
+
+    def __len__(self) -> int:
+        return self.time_steps
+
+    @overload
+    def __getitem__(self, index: int) -> _Record: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[_Record, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> _Record | tuple[_Record, ...]:
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return self.flat.narrow_batch(index * self.batch_size, self.batch_size)
+
 
 
 def target_cell_from_xy(x: Tensor, y: Tensor, *, width: int = 18, height: int = 32) -> Tensor:
@@ -205,7 +264,11 @@ def _validate_vocab_ids(ids: Tensor, mask: Tensor, *, vocab_size: int, label: st
 
 
 def _require_padding_value(tensor: Tensor, mask: Tensor, value: int | float | bool, label: str) -> None:
-    if torch.any(tensor[~mask] != value):
+    # 广播检查保留全部行，避免为高维填充列创建索引和同样大的临时副本。
+    if tensor.shape[:mask.ndim] != mask.shape:
+        raise ValueError(f"{label} 的填充掩码与张量维度不匹配")
+    padding = (~mask).reshape(mask.shape + (1,) * (tensor.ndim - mask.ndim))
+    if torch.any((tensor != value) & padding):
         raise ValueError(f"{label} has non-canonical padding")
 
 
@@ -744,10 +807,9 @@ class ActionCandidatesV4(TensorRecordV4):
         nongrid = self.mask & (self.target_mode != TARGET_GRID)
         if torch.any(nongrid & self.placement.flatten(2).any(dim=-1)):
             raise ValueError("non-GRID candidates must not carry placement cells")
-        for row in range(batch_size):
-            uids = self.uid[row, self.mask[row]]
-            if uids.numel() != torch.unique(uids).numel():
-                raise ValueError("candidate UIDs must be unique within each row")
+        sorted_uids = self.uid.masked_fill(~self.mask, -1).sort(dim=-1).values
+        if torch.any((sorted_uids[:, 1:] != -1) & (sorted_uids[:, 1:] == sorted_uids[:, :-1])):
+            raise ValueError("candidate UIDs must be unique within each row")
         _validate_padding(
             self,
             "candidates",
@@ -793,6 +855,43 @@ class UniversalSemanticBatchV4(TensorRecordV4):
             + self.opponent_cards.mask.shape[1]
             + self.groups.mask.shape[1]
         )
+
+    def trim_il_padding(self) -> Self:
+        """校验后只裁掉整批共用的空尾列，保留空洞、引用地址和至少一个占位。"""
+        groups = self.groups
+        events = self.events
+        edges = self.relation_edges
+        effects = self.active_effects
+        prefix = self.global_token_count - groups.mask.shape[1]
+
+        def width(mask: Tensor) -> Tensor:
+            columns = torch.arange(1, mask.shape[1] + 1, device=mask.device)
+            return (columns * mask.any(0)).amax() if columns.numel() else columns.new_zeros(())
+
+        def end(indices: Tensor) -> Tensor:
+            return indices.amax() + 1 if indices.numel() else indices.new_zeros(())
+
+        # 事件和边可指向未激活的行，不能只数 mask 中的真值。
+        group_end = torch.stack((
+            width(groups.mask), end(events.source_group_index), end(self.candidates.source_group_index),
+            end(events.target_token_index) - prefix, end(edges.source) - prefix, end(edges.target) - prefix,
+        )).amax()
+        child_end = torch.stack((
+            width(groups.child_mask), end(self.candidates.source_child_index),
+            end(effects.parent_index.masked_fill(effects.parent_type != EFFECT_PARENT_CHILD, -1)),
+        )).amax()
+        g, c, e, a, r = torch.stack((
+            group_end, child_end, width(events.mask), width(effects.mask), width(edges.mask)
+        )).clamp_min(1).tolist()
+
+        def crop(record, size, child_size=None):
+            return replace(record, **{
+                f.name: getattr(record, f.name)[:, :(child_size if f.name.startswith("child_") else size)]
+                for f in fields(record)
+            })
+
+        return replace(self, groups=crop(groups, g, c), events=crop(events, e),
+                       active_effects=crop(effects, a), relation_edges=crop(edges, r))
 
     def to_storage(
         self, device: torch.device | str = "cpu", *, float_dtype: torch.dtype | None = torch.float16
@@ -1004,6 +1103,7 @@ class PolicyOutputV4(TensorRecordV4):
     # [B, micro, K] top-K location cells per step (-1 for non-GRID) —
     # daybreak Decider(top=...) candidates for the placement search.
     search_topk: Tensor | None = None
+    anticipation_logits: Tensor | None = None
 
 
 _PADDING_VALUES = {

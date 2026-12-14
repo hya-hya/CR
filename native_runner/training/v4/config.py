@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 from ..card_features import CARD_MECHANIC_FEATURE_NAMES, CARD_STATIC_FEATURE_NAMES
 
@@ -318,6 +318,21 @@ class ModelConfigV4:
     shadow_feature_dim: int = len(SHADOW_FEATURE_NAMES)
     initial_act_probability: float = 0.15
     initial_second_probability: float = 0.25
+    # 位置头数值稳定化（fp32 + 有界 FiLM + QK-Norm + 有界尺度）：
+    # 默认 False 与历史 checkpoint 逐位兼容；新全量训练开启以杜绝双线性发散。
+    location_head_stable: bool = False
+    # 旧权重默认走原关系网络。速猪分路编码器单独训练，不能混装旧权重。
+    lane_encoder: bool = False
+    anticipation: bool = False
+
+    def with_lane_encoder(self) -> ModelConfigV4:
+        """速猪专用的分路编码器，保留观测维度与动作契约。"""
+        return replace(
+            self, lane_encoder=True, card_semantic_dim=48, effect_dim=32,
+            child_dim=64, token_dim=128, group_dim=128, candidate_dim=128,
+            attention_heads=4, learned_scatter_channels=16, spatial_hidden_channels=48,
+            spatial_res_blocks=2, lstm_input_dim=384, lstm_hidden_dim=384, decoder_hidden_dim=384,
+        )
 
     def __post_init__(self) -> None:
         invalid = sorted(item.name for item in fields(self) if item.type == "int" and getattr(self, item.name) <= 0)
@@ -333,6 +348,8 @@ class ModelConfigV4:
             raise ValueError("V4 card sets are frozen at 8 own and 9 opponent rows")
         if self.delay_offset_ms != (0, 50, 100, 150, 200):
             raise ValueError("V4 delay offsets are frozen at 0..200 ms in 50 ms steps")
+        if self.anticipation and not self.lane_encoder:
+            raise ValueError("后续出牌预测只用于分路模型")
         if self.token_dim != self.group_dim:
             raise ValueError("group_dim and token_dim must match")
         if self.token_dim % self.attention_heads:

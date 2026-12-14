@@ -13,7 +13,7 @@ import torch
 
 from ...battle_env import BattleEnvV1
 from ...contracts import ObservationV1
-from .checkpoint import load_actor_critic_checkpoint
+from .checkpoint import load_actor_critic_checkpoint, model_config_from_checkpoint_payload
 from .decoding import ShadowCandidateLegality, decode_action_sequence_v4
 from .expert import POLICY_DECISION_TICKS
 from .factory import build_episode_tensorizer_v4, build_production_model_v4
@@ -208,18 +208,27 @@ def resolve_v4_checkpoint(path: str | Path) -> Path:
     return matches[-1].resolve()
 
 
-def load_policy_v4(checkpoint: str | Path, *, device: torch.device | str) -> LoadedPolicyV4:
+def load_policy_v4(
+    checkpoint: str | Path, *, device: torch.device | str, expected_sha256: str | None = None,
+) -> LoadedPolicyV4:
     """Construct the production V4 model and load a strict V4 checkpoint."""
 
     checkpoint_path = resolve_v4_checkpoint(checkpoint)
+    digest = sha256_file(checkpoint_path)
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise ValueError(f"V4 权重 SHA-256 与指定值不匹配：{checkpoint_path}")
     actual_device = torch.device(device)
-    model = build_production_model_v4(device=actual_device)
-    payload = load_actor_critic_checkpoint(checkpoint_path, model, map_location=actual_device, restore_rng=False)
+    raw_payload = torch.load(checkpoint_path, map_location=actual_device, weights_only=False)
+    model_config = model_config_from_checkpoint_payload(raw_payload)
+    model = build_production_model_v4(device=actual_device, config=model_config)
+    payload = load_actor_critic_checkpoint(
+        checkpoint_path, model, map_location=actual_device, restore_rng=False, payload=raw_payload,
+    )
     model.eval()
     return LoadedPolicyV4(
         model=model,
         checkpoint_path=checkpoint_path,
-        checkpoint_sha256=sha256_file(checkpoint_path),
+        checkpoint_sha256=digest,
         checkpoint_id=str(payload["checkpoint_id"]),
         update_step=int(payload["update_step"]),
         training_stage=str(payload["training_stage"]),
