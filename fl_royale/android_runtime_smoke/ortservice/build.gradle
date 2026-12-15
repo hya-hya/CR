@@ -1,0 +1,31 @@
+plugins {
+    id 'com.android.application'
+}
+android {
+    namespace 'com.firstlight.ortservice'
+    compileSdk 34
+    buildToolsVersion System.getenv('FL_BUILD_TOOLS_VERSION') ?: '36.1.0'
+    defaultConfig {
+        applicationId 'com.firstlight.ortservice'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        ndk { abiFilters 'x86_64' }
+    }
+    buildFeatures { aidl true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets {
+        main {
+            aidl.srcDir '../aidl'
+            java.srcDir '../../on_device/java'
+            java.srcDir '../../build/generated-java'
+            java.include '**/OnDeviceOrtPolicy.java', '**/PolicyModelCatalog.java', '**/LocalPolicyService.java'
+            assets.srcDir '../../build/android-assets'
+        }
+    }
+}
+dependencies { implementation files('../../build/tools/onnxruntime-android-1.30.0.aar') }

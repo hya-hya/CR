@@ -210,6 +210,7 @@ def resolve_v4_checkpoint(path: str | Path) -> Path:
 
 def load_policy_v4(
     checkpoint: str | Path, *, device: torch.device | str, expected_sha256: str | None = None,
+    weights_only: bool = False,
 ) -> LoadedPolicyV4:
     """Construct the production V4 model and load a strict V4 checkpoint."""
 
@@ -218,7 +219,7 @@ def load_policy_v4(
     if expected_sha256 is not None and digest != expected_sha256.lower():
         raise ValueError(f"V4 权重 SHA-256 与指定值不匹配：{checkpoint_path}")
     actual_device = torch.device(device)
-    raw_payload = torch.load(checkpoint_path, map_location=actual_device, weights_only=False)
+    raw_payload = torch.load(checkpoint_path, map_location=actual_device, weights_only=weights_only)
     model_config = model_config_from_checkpoint_payload(raw_payload)
     model = build_production_model_v4(device=actual_device, config=model_config)
     payload = load_actor_critic_checkpoint(

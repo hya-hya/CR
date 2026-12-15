@@ -1,0 +1,14 @@
+{
+  "schema": "fl-royale.local-v4.v1",
+  "default": "hog26_lane4",
+  "models": [
+    {
+      "id": "hog26_lane4",
+      "label": "2.6 速猪",
+      "description": "本机训练 · 第 9265 步",
+      "deck": "hog26",
+      "checkpoint": "../../artifacts/hog26-20261212/fast-study/lane4/checkpoint-step-00009265.pt",
+      "sha256": "8c056912e32d67da832980294ea92c3aa8daf84d2b5c8d7f1bebfc37048aa424"
+    }
+  ]
+}

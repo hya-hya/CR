@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 原版 GameApp.onCreate 使用 WifiManager，包内仍不声明 INTERNET 权限。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <application android:name="com.firstlight.localruntime.CheckApplication">
+        <meta-data android:name="io.sentry.auto-init" android:value="false" />
+        <meta-data android:name="io.sentry.enabled" android:value="false" />
+        <meta-data android:name="io.sentry.dsn" android:value="" />
+        <meta-data android:name="nt.wildcat.min-supported-sdk" android:value="24" />
+        <activity android:name="com.supercell.clashroyale.GameApp"
+            android:process=":client" android:exported="false" android:launchMode="singleTask"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize"
+            android:screenOrientation="sensorPortrait"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:windowSoftInputMode="adjustNothing|stateUnchanged" />
+    </application>
+</manifest>

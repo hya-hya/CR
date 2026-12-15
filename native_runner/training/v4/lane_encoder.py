@@ -235,7 +235,7 @@ class LaneEncoder(nn.Module):
                 self.ability(prev.ability_vocab_id),
                 _geometry(pos) * (prev.target_cell >= 0).unsqueeze(-1),
                 prev.source_position / 32,
-                torch.stack((prev.variant, prev.delay_offset_bin, prev.action_mask), dim=-1).float(),
+                torch.stack((prev.variant, prev.delay_offset_bin, prev.action_mask.long()), dim=-1).float(),
             ),
             dim=-1,
         )
@@ -255,7 +255,9 @@ class LaneEncoder(nn.Module):
                     self.form(a.effective_form),
                     self.ability(a.ability_vocab_id),
                     a.runtime_features,
-                    torch.stack((a.variant, balance / 10, balance.clamp(-1, 1), balance >= -1e-6), dim=-1),
+                    # ONNX Concat 不隐式提升整数和布尔类型，显式使用余额的浮点精度。
+                    torch.stack((a.variant.to(balance.dtype), balance / 10, balance.clamp(-1, 1),
+                                 (balance >= -1e-6).to(balance.dtype)), dim=-1),
                 ),
                 dim=-1,
             )

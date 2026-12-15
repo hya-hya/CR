@@ -1,0 +1,10 @@
+{
+  "chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl": "811547210b01eefb0fb850fd35bd27b53a00a76b9466b8c03e049b7e8175004b",
+  "chaquopy_libcxx-180000-0-py3-none-android_24_x86_64.whl": "dd56e48a66d08e352a1aacb6e3e9ff50788ae1b140b30bbd33d8bbb6854390c4",
+  "chaquopy_libgfortran-4.9-0-py3-none-android_21_arm64_v8a.whl": "0b4caed1147f2a19707d4ba730afea57f7b8f2d8c046d8a48cf49377741c4604",
+  "chaquopy_libgfortran-4.9-0-py3-none-android_21_x86_64.whl": "375b3f8949f1826a969586fa529178f469f5e86565896be201264cf7faa35ee8",
+  "chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl": "1e8e67a4f9e2fcde384890678bafbf7ffefe7b2cb4887e5c2996ba7607f4324c",
+  "chaquopy_openblas-0.2.20-5-py3-none-android_21_x86_64.whl": "6b258351c0ce1229f71057808f51117ab96c291d3ef1887a92e1d5fb75d319be",
+  "numpy-1.26.2-0-cp312-cp312-android_21_arm64_v8a.whl": "d144088be25177f118c4a91ee88c7b4c37e38209f7c05c9b496b21480d95cc75",
+  "numpy-1.26.2-0-cp312-cp312-android_21_x86_64.whl": "2404cbf71e922e9b8ac97e7b58d0adea6d2bb4106746280bddd069c72164e52a"
+}

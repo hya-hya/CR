@@ -165,12 +165,11 @@ class ShadowCandidateLegality:
         return output
 
     def apply(
-        self, rows: Tensor, candidate_index: Tensor, target_cell: Tensor, delay_offset_bin: Tensor, *, step: int
+        self, rows: Tensor, candidate_index: Tensor, target_cell: Tensor, delay_offset_bin: Tensor, *, step: int,
+        fixed_shape: bool = False,
     ) -> None:
-        if not (rows.is_cuda and torch.cuda.is_current_stream_capturing()):
-            # Preserve the established sparse eager/training path. The fixed
-            # masked implementation below is selected only while recording the
-            # dedicated batch-1 live CUDA Graph.
+        if not fixed_shape and not (rows.is_cuda and torch.cuda.is_current_stream_capturing()):
+            # 训练仍走稀疏路径，安卓导出和 CUDA Graph 共用下面的固定形状实现。
             indices = rows.nonzero(as_tuple=False).flatten()
             if indices.numel() == 0:
                 return

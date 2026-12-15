@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+def compat = project.hasProperty("flCompat")
+def engineCheck = compat && project.hasProperty("flCheckEngine")
+android {
+    namespace 'com.firstlight.localruntime'
+    compileSdk 34
+    buildToolsVersion System.getenv('FL_BUILD_TOOLS_VERSION') ?: '36.1.0'
+    defaultConfig {
+        applicationId = engineCheck ? 'com.firstlight.enginecheck' :
+                (compat ? 'com.firstlight.runtimecheck' : 'com.firstlight.localruntime')
+        manifestPlaceholders = [checkLabel: engineCheck ? 'FL Royale 16 引擎检查' : 'FL Royale 16 运行时检查']
+        minSdk 24
+        targetSdk 34
+        versionCode = engineCheck ? 160635001 : 1
+        versionName = engineCheck ? '16.635.1' : '2.0'
+        ndk {
+            abiFilters 'arm64-v8a'
+            if (compat && !engineCheck) abiFilters 'x86_64'
+        }
+    }
+    buildFeatures { aidl = true }
+    buildTypes {
+        debug {
+            if (engineCheck) debuggable false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+    sourceSets {
+        if (engineCheck) debug.manifest.srcFile 'src/engine/AndroidManifest.xml'
+        main {
+            aidl.srcDir '../aidl'
+            java.srcDir '../../on_device/java'
+            java.srcDir '../../build/generated-java'
+            assets.srcDir '../../build/android-assets'
+            if (compat) {
+                manifest.srcFile 'src/compat/AndroidManifest.xml'
+                java.srcDir 'src/compat/java'
+                java.srcDir '../../resource_bootstrap/src'
+                assets.srcDir project.property('flCompat')
+            }
+        }
+    }
+}
+dependencies { implementation files('../../build/tools/onnxruntime-android-1.30.0.aar') }
+chaquopy {
+    defaultConfig {
+        version '3.12'
+        buildPython System.getenv('FL_PYTHON') ?: 'python'
+        pip {
+            install 'numpy==1.26.2'
+            if (project.hasProperty('wheelhouse')) {
+                options '--no-index', '--find-links', project.property('wheelhouse').toString()
+            }
+        }
+        extractPackages 'native_runner', 'fl_royale'
+    }
+    sourceSets {
+        main { srcDir '../../build/mobile-semantics' }
+    }
+}

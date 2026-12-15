@@ -717,6 +717,23 @@ class UniversalCardPolicyV4(nn.Module):
     def _choice(distribution: Categorical, *, sample: bool) -> Tensor:
         return distribution.sample() if sample else distribution.logits.argmax(dim=-1)
 
+    def act_with_uniforms(
+        self, batch: UniversalSemanticBatchV4, state: RecurrentPolicyStateV4, *, episode_start: Tensor,
+        uniforms: Tensor, action_temperature: float = 0.05,
+    ) -> PolicyOutputV4:
+        """离线部署时显式传入随机数，保证安卓与桌面可重放同一组分类采样。
+
+        每步依次消费出牌门、第一张的卡/位置/延迟、继续门、第二张的卡/位置/延迟。
+        取值为 [0, 1)，负数表示该头取最大概率。训练与原在线入口的随机流不受影响。
+        """
+        if tuple(uniforms.shape) != (batch.batch_size, 8):
+            raise ValueError("离线策略每个样本需要 8 个采样值")
+        context = self.forward(batch, state, episode_start=episode_start, validate=False)
+        return self._decode(
+            batch, context, sample=False, forced_actions=None, gate_temperature=1.0,
+            action_temperature=action_temperature, continue_temperature=1.0, validate=False, uniforms=uniforms,
+        )
+
     def _decode(
         self,
         batch: UniversalSemanticBatchV4,
@@ -733,7 +750,17 @@ class UniversalCardPolicyV4(nn.Module):
         action_mix: float = 0.0,
         skip_wait_actions: bool = False,
         skip_unused_second: bool = False,
+        uniforms: Tensor | None = None,
     ) -> PolicyOutputV4:
+        def choose(distribution: Categorical, index: int) -> Tensor:
+            if uniforms is None:
+                return self._choice(distribution, sample=sample)
+            # 以累计概率末项归一化，避免单精度求和误差选中尾部的非法候选。
+            cdf = distribution.probs.cumsum(dim=-1)
+            draw = uniforms[:, index : index + 1]
+            picked = ((cdf / cdf[:, -1:]) > draw).to(torch.long).argmax(dim=-1)
+            return torch.where(draw[:, 0] < 0, distribution.logits.argmax(dim=-1), picked)
+
         config = self.config
         candidates = batch.candidates
         batch_size, candidate_count = candidates.mask.shape
@@ -769,7 +796,7 @@ class UniversalCardPolicyV4(nn.Module):
             if forced_actions is not None
             else preselected_gate
             if preselected_gate is not None
-            else self._choice(gate_distribution, sample=sample)
+            else choose(gate_distribution, 0)
         )
         if tuple(gate.shape) != (batch_size,):
             raise ValueError("preselected gate has the wrong batch shape")
@@ -877,7 +904,7 @@ class UniversalCardPolicyV4(nn.Module):
             selected_candidate = (
                 resolved[:, step].clamp_min(0)
                 if resolved is not None
-                else self._choice(candidate_distribution, sample=sample)
+                else choose(candidate_distribution, 1 + 4 * step)
             )
             if validate and torch.any(active & ~legal_candidates.gather(1, selected_candidate[:, None])[:, 0]):
                 raise ValueError("stored candidate is illegal under shadow state")
@@ -901,7 +928,7 @@ class UniversalCardPolicyV4(nn.Module):
             selected_target = (
                 forced_actions.target_cell[:, step].clamp_min(0)
                 if forced_actions is not None
-                else self._choice(location_distribution, sample=sample)
+                else choose(location_distribution, 2 + 4 * step)
             )
             if validate and torch.any(grid & ~placement.flatten(1).gather(1, selected_target[:, None])[:, 0]):
                 raise ValueError("stored target cell is illegal")
@@ -926,7 +953,7 @@ class UniversalCardPolicyV4(nn.Module):
             selected_delay = (
                 forced_actions.delay_offset_bin[:, step].clamp_min(0)
                 if forced_actions is not None
-                else self._choice(delay_distribution, sample=sample)
+                else choose(delay_distribution, 3 + 4 * step)
             )
             if validate and torch.any(active & ~delay_offset_mask.gather(1, selected_delay[:, None])[:, 0]):
                 raise ValueError("stored delay offsets must preserve action order")
@@ -959,7 +986,8 @@ class UniversalCardPolicyV4(nn.Module):
 
             if step == 0:
                 first_action_embedding = selected_action_embedding
-                shadow.apply(active, selected_candidate, selected_target, selected_delay, step=step)
+                shadow.apply(active, selected_candidate, selected_target, selected_delay, step=step,
+                             fixed_shape=uniforms is not None)
                 remaining_mask = shadow.candidate_mask()
                 legal_candidates = remaining_mask
                 pool = self.lane_encoder.pool if self.config.lane_encoder else self.candidate_encoder.pool
@@ -977,7 +1005,7 @@ class UniversalCardPolicyV4(nn.Module):
                 continue_choice = (
                     (forced_actions.micro_action_count == 2).to(torch.long)
                     if forced_actions is not None
-                    else self._choice(continue_distribution, sample=sample)
+                    else choose(continue_distribution, 4)
                 )
                 if validate and torch.any(act & (continue_choice == 1) & ~remaining_mask.any(dim=-1)):
                     raise ValueError("stored SECOND choice has no legal candidate")
