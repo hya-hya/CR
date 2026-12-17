@@ -3,7 +3,9 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <string>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -327,9 +329,29 @@ std::tuple<Tensor, Tensor, Tensor> ppo_objective(
     return {loss, policy_sum.detach(), metrics};
 }
 
+#include "aux_training.inc"
+#include "lane_training.inc"
+
 }  // 匿名命名空间
 
 TORCH_LIBRARY(cr_v4_training, m) {
+    m.def("opponent_targets", TORCH_FN(opponent_targets));
+    m.def("future_labels", TORCH_FN(future_labels));
+    m.def("gate_objective", TORCH_FN(gate_objective));
+    m.def("projected_update", TORCH_FN(projected_update));
+    m.def("hog_nll", TORCH_FN(hog_nll));
+    m.def("lane_encode", TORCH_FN(lane_encode));
+    m.def("calibration_loss", TORCH_FN(calibration_loss));
+    m.def("anticipation_loss", TORCH_FN(anticipation_loss));
+    m.def("opponent_losses", TORCH_FN(opponent_losses));
+    m.def("lane_stats", TORCH_FN(lane_stats));
+    m.def("live_critic", TORCH_FN(live_critic));
+    m.def("live_weights", TORCH_FN(live_weights));
+    m.def("project_gate", TORCH_FN(project_gate));
+    m.def("interval_nll", TORCH_FN(interval_nll));
+    m.def("gate_losses", TORCH_FN(gate_losses));
+    m.def("expert_objective", TORCH_FN(expert_objective));
+    m.def("distributed_loss", TORCH_FN(distributed_loss));
     m.def("discounted_returns(Tensor rewards, Tensor terminated, Tensor truncated, Tensor bootstrap, float gamma) -> Tensor");
     m.def("gae(Tensor rewards, Tensor values, Tensor next_values, Tensor terminated, Tensor truncated, "
           "float gamma, float gae_lambda) -> (Tensor, Tensor)");

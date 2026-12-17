@@ -358,6 +358,14 @@ def _atomic_write_json(destination: Path, payload: Mapping[str, object]) -> None
     _atomic_write(destination, _canonical_json(payload) + b"\n")
 
 
+def _pack_opponent_memory(tensors, sequences):
+    rows = [s.opponent_memory for s in sequences if s.opponent_memory is not None]
+    if rows:
+        if len(rows) != len(sequences):
+            raise ValueError("同一分片不能混用公开估计与对手内存标签")
+        tensors["opponent_memory"] = torch.cat(rows, dim=0).contiguous()
+
+
 def write_il_cache_shard(
     destination: str | Path,
     results: Sequence[ReplayProductionResultV4],
@@ -439,6 +447,7 @@ def write_il_cache_shard(
             [sequence.valid_mask if (value := getattr(sequence, name)) is None else value for sequence in sequences],
             dim=0,
         ).contiguous()
+    _pack_opponent_memory(tensors, sequences)
     tensors["sequence_offsets"] = torch.tensor(
         [descriptor.offset for descriptor in descriptors] + [offset], dtype=torch.long
     )
@@ -562,6 +571,9 @@ class ILCacheShardV1:
                 self.observations, self.actions, self.gate_loss_mask
             ).cpu()
             self.legacy_dropped_expert_frames = int(self.legacy_dropped_expert_mask.sum())
+        self.opponent_memory = tensors.get("opponent_memory")
+        if (self.manifest.get("contract") or {}).get("opponent_labels") == "memory-v1" and self.opponent_memory is None:
+            raise ValueError("分片缺少声明的对手内存标签")
         self._validate_layout()
 
     @property
@@ -570,6 +582,10 @@ class ILCacheShardV1:
 
     def _validate_layout(self) -> None:
         frames = self.owner_frames
+        if self.opponent_memory is not None and (
+            self.opponent_memory.shape != (frames, 1, 9) or self.opponent_memory.dtype != torch.long
+        ):
+            raise ValueError("对手内存标签与分片长度或类型不匹配")
         if self.observations.batch_size != frames:
             raise ValueError("cache observation frame count disagrees with masks")
         if int(self.actions.gate.shape[0]) != frames:
@@ -630,6 +646,7 @@ class ILCacheShardV1:
             returns=self.returns[frame_slice],
             gate_loss_mask=(self.gate_loss_mask[frame_slice] if descriptor.gate_loss_mask_present else None),
             value_loss_mask=(self.value_loss_mask[frame_slice] if descriptor.value_loss_mask_present else None),
+            opponent_memory=None if self.opponent_memory is None else self.opponent_memory[frame_slice],
             sequence_id=descriptor.sequence_id,
             natural_time=descriptor.natural_time,
         )
@@ -641,6 +658,8 @@ class ILCacheShardV1:
         staged.actions = self.actions.to(device, non_blocking=True)
         for name in IL_TIME_FIELDS:
             setattr(staged, name, getattr(self, name).to(device, non_blocking=True))
+        if getattr(self, "opponent_memory", None) is not None:
+            staged.opponent_memory = self.opponent_memory.to(device, non_blocking=True)
         return staged
 
     def load_batch(
@@ -697,6 +716,10 @@ class ILCacheShardV1:
             ):
                 value = None
             time_tensors[name] = value if device is None or value is None else value.to(device, non_blocking=non_blocking)
+        if getattr(self, "opponent_memory", None) is not None:
+            rows = self.opponent_memory.index_select(0, indices).view(time_steps, batch_size, 9)
+            rows = rows.masked_fill(~padding_mask.unsqueeze(-1), -1)
+            time_tensors["opponent_memory"] = rows if device is None else rows.to(device, non_blocking=non_blocking)
         if device is not None:
             observations = observations.to_model_input(
                 device, float_dtype=model_float_dtype, non_blocking=non_blocking,
@@ -882,7 +905,7 @@ def collate_loaded_il_batches(
             sequence, observations=observations, actions=actions,
             **{
                 name: value.to(device, non_blocking=non_blocking)
-                for name in IL_TIME_FIELDS
+                for name in (*IL_TIME_FIELDS, "opponent_memory")
                 if (value := getattr(sequence, name)) is not None
             },
         )
@@ -962,7 +985,7 @@ def assert_il_sequences_exact(expected: ILSequenceV4, actual: ILSequenceV4) -> N
                     or not torch.equal(left_tensor, right_tensor)
                 ):
                     raise AssertionError(f"cached {field} {step}.{name} differs")
-    for name in IL_TIME_FIELDS:
+    for name in (*IL_TIME_FIELDS, "opponent_memory"):
         left = getattr(expected, name)
         right = getattr(actual, name)
         if (left is None) != (right is None):

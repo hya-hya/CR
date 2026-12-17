@@ -22,6 +22,7 @@ from torch import Tensor, nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
+from . import training_core
 from .cache import (
     ILCacheChunkRefV1,
     ILCacheSequenceDescriptorV1,
@@ -49,11 +50,48 @@ from .imitation import (
 )
 from .imitation_validation import VALIDATION_STAT_COUNT, validation_metrics, validation_sums
 from .forecast import anticipation_loss, future_labels
+from .opponent import opponent_losses, opponent_metrics, opponent_sums, opponent_targets
 from .learning import RecurrentEvaluationV4, evaluate_recurrent_sequence
 from .resident_cache import PackedShard, ResidentCache
+from .lane_batches import LaneCache, PreparedShard, host_limit_bytes
+from .lane_graph import lane_step
 from .model import UniversalCardPolicyV4
 from .tensors import RecurrentPolicyStateV4
 from .training_core import add_training_core_argument, configure_training_core
+
+
+class _EpochAverage:
+    """末轮每个分片组完成后等权平均一次，暂停和定期保存都不会增加采样次数。"""
+
+    def __init__(self, policy: nn.Module, saved: dict | None, completed: int):
+        self.params = dict(policy.named_parameters())
+        self.count = completed
+        self.mean = {}
+        if completed:
+            if not saved or saved["count"] != completed or saved["mean"].keys() != self.params.keys():
+                raise ValueError("末轮平均权重与训练进度不一致")
+            for key, param in self.params.items():
+                value = saved["mean"][key]
+                if value.shape != param.shape or value.dtype != param.dtype:
+                    raise ValueError(f"末轮平均权重格式错误 {key}")
+                self.mean[key] = value.to(param.device)
+
+    @torch.no_grad()
+    def update(self):
+        self.count += 1
+        if self.count == 1:
+            self.mean = {key: param.clone() for key, param in self.params.items()}
+        else:
+            for key, param in self.params.items():
+                self.mean[key].lerp_(param, 1 / self.count)
+
+    @torch.no_grad()
+    def apply(self):
+        for key, param in self.params.items():
+            param.copy_(self.mean[key])
+
+    def state_dict(self):
+        return {"count": self.count, "mean": self.mean}
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,7 +466,7 @@ def _iter_loaded_groups(
     load_workers: int,
     prefetch: bool,
     prefetch_depth: int = 1,
-    resident: ResidentCache | None = None,
+    resident: ResidentCache | LaneCache | None = None,
 ):
     """并发解压后按训练计划取回，持有的预读分片数量有上限。"""
     if prefetch_depth < 1:
@@ -440,7 +478,7 @@ def _iter_loaded_groups(
     def local_group(index: int) -> tuple[ShardTrainingPlanV1, ...]:
         return groups[index][local_start : local_start + shards_per_rank]
 
-    def load(plans: tuple[ShardTrainingPlanV1, ...]) -> tuple[tuple[ILCacheShardV1 | PackedShard, ...], float]:
+    def load(plans: tuple[ShardTrainingPlanV1, ...]) -> tuple[tuple[ILCacheShardV1 | PackedShard | PreparedShard, ...], float]:
         started = time.perf_counter()
         if resident is None:
             shards = load_il_cache_shards([plan.summary_path for plan in plans], workers=load_workers)
@@ -498,6 +536,11 @@ def _distributed_loss(
     global_stats = torch.cat((local_counts, local_sums))
     if world_size > 1:
         dist.all_reduce(global_stats, op=dist.ReduceOp.SUM)
+    if training_core.training_ops is not None:
+        return training_core.training_ops.distributed_loss(
+            total, [getattr(losses, name) for name, _ in _LOSS_HEADS],
+            [getattr(weights, name) for name, _ in _LOSS_HEADS], local_counts, global_stats, world_size,
+        )
     global_counts, global_sums = global_stats.chunk(2)
     denominator = global_counts.clamp_min(1.0)
     scales = local_counts * float(world_size) / denominator
@@ -597,6 +640,7 @@ def _evaluate_cache(
     on_chunk: Callable[[tuple[str, ...], ILSequenceV4, RecurrentEvaluationV4], None] | None = None,
 ) -> dict[str, float | int | None]:
     stats = torch.zeros(VALIDATION_STAT_COUNT, dtype=torch.float64, device=device)
+    opponent_stats = torch.zeros((2, 12), dtype=torch.float64, device=device)
     training = module.training
     module.eval()
 
@@ -640,14 +684,28 @@ def _evaluate_cache(
                                             observations_prevalidated=prechecked)
                         state = evaluation.final_state
                     stats += validation_sums(sequence, evaluation)
+                    if evaluation.opponent_logits is not None:
+                        targets = opponent_targets(sequence, module.policy.horizons, module.policy.opponent_costs)
+                        source = int(sequence.opponent_memory is not None)
+                        opponent_stats[source] += opponent_sums(evaluation.opponent_logits, targets)
                     if on_chunk is not None:
                         on_chunk(replay_tags, sequence, evaluation)
             del shard
         if world_size > 1:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        return validation_metrics(stats)
+            dist.all_reduce(opponent_stats, op=dist.ReduceOp.SUM)
+        return {**validation_metrics(stats), **opponent_metrics(opponent_stats)}
     finally:
         module.train(training)
+
+
+def _aux_metrics(auxiliary, args):
+    if auxiliary is None:
+        return {}
+    names = ["anticipation"] if args.anticipation_weight else []
+    if args.opponent_weight:
+        names.extend(("opponent_elixir_loss", "opponent_cycle_loss", "opponent_timing_loss", "opponent_card_loss"))
+    return dict(zip(names, auxiliary.detach().flatten().tolist(), strict=True))
 
 
 def _training_device(expected_world_size: int):
@@ -693,6 +751,7 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    parser.add_argument("--timing-weight", type=float, help="出手门和延迟的损失倍率，续训沿用检查点")
     parser.add_argument("--gate-act-weight", type=float, help="ACT 损失权重，续训时默认沿用 checkpoint")
     parser.add_argument(
         "--gate-prior-correction", action=argparse.BooleanOptionalAction, default=None,
@@ -703,6 +762,7 @@ def main() -> None:
         help="命令未获核验时屏蔽所有动作损失，价值损失仍使用独立掩码",
     )
     parser.add_argument("--delay-neighbor-weight", type=float, default=DEFAULT_IL_DELAY_NEIGHBOR_WEIGHT)
+    parser.add_argument("--opponent-weight", type=float, help="对手圣水、牌序和后续出牌的平均损失权重")
     parser.add_argument("--anticipation-weight", type=float, help="训练时预测后续出牌的辅助损失权重")
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--seed", type=int, default=20260819)
@@ -722,6 +782,9 @@ def main() -> None:
     parser.add_argument("--balance-chunks", action="store_true", help="在相同更新数下提高最小批次的有效帧数")
     parser.add_argument("--max-time-steps", type=int, help="尾段自适应时间窗上限，默认保持固定时间窗")
     parser.add_argument("--fast-il", action="store_true", help="裁剪空尾列并融合无中途重置的循环计算")
+    parser.add_argument("--delay-phase", action="store_true", help="学习相邻决策窗的延迟偏置")
+    parser.add_argument("--lane-graph", action="store_true", help="单动作分路模型使用稀疏批次和 CUDA 图")
+    parser.add_argument("--average-last-epoch", action="store_true", help="在余弦调度末轮按组平均模型参数")
     parser.add_argument("--lane-encoder", action="store_true", help="按阵营和左右路汇总，出牌时计算落点特征")
     parser.add_argument("--light-encoder", action="store_true", help="使用两层关系编码器和单个空间残差块")
     parser.add_argument("--resident-gib", type=float, default=0.0, help="跨轮复用的分片显存预算")
@@ -839,6 +902,10 @@ def main() -> None:
     else:
         model_config = ModelConfigV4(location_head_stable=bool(args.location_head_stable))
 
+    if args.delay_phase:
+        if raw_checkpoint_payload is not None and not model_config.delay_phase:
+            parser.error("延迟相位设置与检查点不一致")
+        model_config = replace(model_config, delay_phase=True)
     if args.lane_encoder:
         if args.light_encoder:
             parser.error("分路编码器与轻量关系编码器不能同时指定")
@@ -865,9 +932,31 @@ def main() -> None:
         if args.resume and (saved_weight != args.anticipation_weight
                             or bool(saved_weight) != model_config.anticipation):
             parser.error("续训必须沿用原后续出牌监督设置")
-        model_config = replace(model_config, anticipation=bool(args.anticipation_weight))
+        saved_opponent = ((raw_checkpoint_payload or {}).get("extra") or {}).get("opponent_weight", 0.0)
+        if args.opponent_weight is None:
+            args.opponent_weight = saved_opponent
+        if not math.isfinite(args.opponent_weight) or args.opponent_weight < 0:
+            parser.error("对手监督权重必须非负且有限")
+        if args.opponent_weight and not (model_config.lane_encoder and args.fast_il):
+            parser.error("对手监督需要分路模型与 --fast-il")
+        if args.resume and (saved_opponent != args.opponent_weight
+                            or bool(saved_opponent) != model_config.opponent_prediction):
+            parser.error("续训必须沿用原对手监督设置")
+        model_config = replace(model_config, anticipation=bool(args.anticipation_weight),
+                               opponent_prediction=bool(args.opponent_weight))
     if args.fast_il and not compact_batches:
         parser.error("--fast-il 需要单卡紧凑批次与 C++ 预编码")
+    graph_cache = None
+    graphs = {}
+    if args.lane_graph:
+        if not (args.lane_encoder and args.fast_il and args.stage_shard and args.validate and
+                args.trusted_actions_only and args.autocast == "bfloat16" and args.anticipation_weight and
+                not args.evaluate_checkpoint):
+            parser.error("--lane-graph 需要单卡分路模型、BF16、完整校验、可信动作、整片取批和后续出牌监督")
+        limit = resident.limit if resident else 0
+        graph_cache = LaneCache(max(0, limit - 512 * 2**20), host_limit_bytes() if limit else 0)
+        if resident:
+            resident.limit = min(limit, 512 * 2**20)
     policy = build_production_model_v4(device=device, config=model_config)
     training_module = _DistributedImitationModule(policy, fast_il=args.fast_il)
     autocast_dtype = _autocast_dtype(args.autocast)
@@ -922,10 +1011,21 @@ def main() -> None:
         if not isinstance(extra, Mapping):
             raise ValueError("resume checkpoint has no cache training cursor")
         previous_options = extra
+        if bool(extra.get("lane_graph", False)) != args.lane_graph:
+            parser.error("续训必须沿用原 --lane-graph 设置")
+        if bool(extra.get("average_last_epoch", False)) != args.average_last_epoch:
+            parser.error("续训必须沿用原 --average-last-epoch 设置")
         if bool(extra.get("fast_il", False)) != args.fast_il:
             parser.error("续训必须沿用原 --fast-il 设置")
         start_epoch = int(extra.get("next_epoch", 0))
         start_group = int(extra.get("next_group", 0))
+    saved_timing = previous_options.get("timing_weight", 1.0)
+    if args.timing_weight is None:
+        args.timing_weight = saved_timing
+    if args.resume and args.timing_weight != saved_timing:
+        parser.error("恢复训练的时机权重与检查点不一致")
+    if not math.isfinite(args.timing_weight) or args.timing_weight <= 0:
+        parser.error("--timing-weight 必须是有限正数")
     if args.gate_act_weight is None:
         args.gate_act_weight = float(previous_options.get("gate_act_weight", DEFAULT_IL_GATE_ACT_WEIGHT))
     if args.gate_prior_correction is None:
@@ -976,7 +1076,10 @@ def main() -> None:
             schedule = requested
         if schedule["total"] != total or schedule["warmup"] >= total:
             parser.error("学习率调度与训练计划不匹配，请核对轮数、数据划分和预热步数")
-    weights = ILLossWeightsV4()
+    if args.average_last_epoch and schedule is None:
+        parser.error("末轮权重平均需要固定的余弦调度计划")
+    average = None
+    weights = ILLossWeightsV4.for_timing(args.timing_weight)
     parameter_count = sum(parameter.numel() for parameter in policy.parameters())
     total_frames = sum(
         plan.owner_frames for epoch in range(args.epochs) for group in epoch_groups(epoch) for plan in group
@@ -1002,11 +1105,16 @@ def main() -> None:
             "prefetch_chunks": args.prefetch_chunks,
             "stage_shard": args.stage_shard,
             "resident_gib": args.resident_gib,
-            "resident_limit_bytes": resident.limit if resident is not None else 0,
+            "resident_limit_bytes": (resident.limit if resident else 0) + (graph_cache.limit if graph_cache else 0),
+            "host_limit_bytes": graph_cache.host_limit if graph_cache else 0,
             "fast_il": args.fast_il,
+            "lane_graph": args.lane_graph,
+            "average_last_epoch": args.average_last_epoch,
             "light_encoder": args.light_encoder,
             "lane_encoder": model_config.lane_encoder,
+            "delay_phase": model_config.delay_phase,
             "anticipation_weight": args.anticipation_weight,
+            "opponent_weight": args.opponent_weight,
             "validation_lanes": args.validation_lanes,
             "max_time_steps": args.max_time_steps,
             "balance_chunks": args.balance_chunks,
@@ -1019,6 +1127,7 @@ def main() -> None:
             "learning_rate": float(optimizer.param_groups[0]["lr"]),
             "lr_schedule": schedule,
             "weight_decay": float(optimizer.param_groups[0]["weight_decay"]),
+            "timing_weight": args.timing_weight,
             "gate_act_weight": args.gate_act_weight,
             "gate_prior_correction": args.gate_prior_correction,
             "trusted_actions_only": args.trusted_actions_only,
@@ -1047,6 +1156,10 @@ def main() -> None:
                     **dataset_metadata,
                     "dropped_legacy_expert_frames": dropped_legacy_expert_frames,
                     "fast_il": args.fast_il,
+                    "lane_graph": args.lane_graph,
+                    "average_last_epoch": args.average_last_epoch,
+                    "average_groups": average.count if average else 0,
+                    "running_average": average.state_dict() if average and next_group else None,
                     "next_epoch": next_epoch,
                     "next_group": next_group,
                     "epochs": args.epochs,
@@ -1059,11 +1172,13 @@ def main() -> None:
                     "shards_per_rank": args.shards_per_rank,
                     "world_size": world_size,
                     "seed": args.seed,
+                    "timing_weight": args.timing_weight,
                     "gate_act_weight": args.gate_act_weight,
                     "gate_prior_correction": args.gate_prior_correction,
                     "trusted_actions_only": args.trusted_actions_only,
                     "delay_neighbor_weight": args.delay_neighbor_weight,
                     "anticipation_weight": args.anticipation_weight,
+                    "opponent_weight": args.opponent_weight,
                 },
             )
             row = {
@@ -1085,16 +1200,25 @@ def main() -> None:
         for epoch in range(start_epoch, args.epochs):
             groups = epoch_groups(epoch)
             epoch_first_group = start_group if epoch == start_epoch else 0
-            for group_index, global_group, local_plans, dummy, shards, cache_load_s, cache_wait_s in _iter_loaded_groups(
+            if args.average_last_epoch and epoch + 1 == args.epochs:
+                average = _EpochAverage(policy, previous_options.get("running_average"), epoch_first_group)
+            loaded_groups = _iter_loaded_groups(
                 groups, first_group=epoch_first_group, rank=rank, shards_per_rank=args.shards_per_rank,
                 dummy_plan=dummy_plan, load_workers=args.load_workers, prefetch=prefetch_shards,
-                prefetch_depth=args.prefetch_depth, resident=resident,
-            ):
+                prefetch_depth=args.prefetch_depth, resident=graph_cache or resident,
+            )
+            for group_index, global_group, local_plans, dummy, shards, cache_load_s, cache_wait_s in loaded_groups:
                 torch.cuda.reset_peak_memory_stats(device)
                 group_started = time.perf_counter()
-                if resident is not None:
-                    shards = (resident.stage(local_plans[0].summary_path, shards[0], device),)
-                local_dropped = sum(
+                cached = isinstance(shards[0], PreparedShard)
+                if args.stage_shard and not cached:
+                    if resident is not None and graph_cache is None:
+                        shards = (resident.stage(local_plans[0].summary_path, shards[0], device),)
+                    else:
+                        shards = (shards[0].stage(device),)
+                    if args.validate:
+                        _validate_staged_observations(policy, shards[0])
+                local_dropped = shards[0].dropped if cached else sum(
                     int(
                         shard.legacy_dropped_expert_mask[
                             shard.descriptors[sequence_index].offset : shard.descriptors[sequence_index].offset
@@ -1115,17 +1239,21 @@ def main() -> None:
                 ranges = _chunk_ranges(
                     global_group, args.time_steps, args.max_time_steps, balance=args.balance_chunks,
                 )
-                if args.stage_shard and resident is None:
-                    shards = (shards[0].stage(device),)
-                if args.stage_shard and args.validate:
-                    _validate_staged_observations(policy, shards[0])
                 group_frames = 0
                 computed_frames = 0
                 last_stats = None
-                chunks = _training_chunks(
-                    shards, local_plans, ranges, device, compact=compact_batches,
-                    steps=args.time_steps, dummy=dummy, loader=chunk_loader,
-                )
+                if cached:
+                    graph_cache.hits += 1
+                    chunks = shards[0].chunks
+                else:
+                    chunks = _training_chunks(
+                        shards, local_plans, ranges, device, compact=compact_batches,
+                        steps=args.time_steps, dummy=dummy, loader=chunk_loader,
+                    )
+                    if graph_cache is not None:
+                        chunks = graph_cache.prepare(
+                            local_plans[0].summary_path, shards[0], policy, chunks, local_dropped,
+                        )
                 for chunk_index, (sequence, local_frames, keep) in enumerate(chunks):
                     if schedule is not None:
                         for param_group in optimizer.param_groups:
@@ -1133,43 +1261,57 @@ def main() -> None:
                     if keep is not None:
                         state = state.index_select(torch.tensor(keep, device=device))
                     optimizer.zero_grad(set_to_none=True)
-                    with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
-                        evaluation = ddp(
-                            sequence, state, validate=args.validate, preencode_observations=args.preencode_observations,
-                            observations_prevalidated=args.stage_shard and args.validate,
-                        )
-                        losses = imitation_loss(
-                            sequence,
-                            evaluation,
-                            weights=weights,
-                            gate_act_weight=args.gate_act_weight,
-                            delay_neighbor_weight=args.delay_neighbor_weight,
-                            trusted_actions_only=args.trusted_actions_only,
-                            gate_prior_correction=args.gate_prior_correction,
-                        )
-                        loss, last_stats = _distributed_loss(losses, weights, world_size=world_size)
-                        auxiliary = None
-                        if args.anticipation_weight:
-                            if evaluation.anticipation_logits is None:
-                                raise RuntimeError("训练缺少后续出牌预测")
-                            target = future_labels(sequence, policy.horizons)
-                            auxiliary = anticipation_loss(evaluation.anticipation_logits, target)
-                            loss = loss + args.anticipation_weight * auxiliary
-                    finite = torch.isfinite(loss).to(torch.int32)
-                    if world_size > 1:
-                        dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+                    if graph_cache is not None:
+                        state, loss, last_stats, auxiliary = lane_step(graphs, policy, sequence, state, args)
+                    else:
+                        with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                            evaluation = ddp(
+                                sequence, state, validate=args.validate, preencode_observations=args.preencode_observations,
+                                observations_prevalidated=args.stage_shard and args.validate,
+                            )
+                            losses = imitation_loss(
+                                sequence,
+                                evaluation,
+                                weights=weights,
+                                gate_act_weight=args.gate_act_weight,
+                                delay_neighbor_weight=args.delay_neighbor_weight,
+                                trusted_actions_only=args.trusted_actions_only,
+                                gate_prior_correction=args.gate_prior_correction,
+                            )
+                            loss, last_stats = _distributed_loss(losses, weights, world_size=world_size)
+                            auxiliary = None
+                            if args.anticipation_weight:
+                                if evaluation.anticipation_logits is None:
+                                    raise RuntimeError("训练缺少后续出牌预测")
+                                target = future_labels(sequence, policy.horizons)
+                                auxiliary = anticipation_loss(evaluation.anticipation_logits, target)
+                                loss = loss + args.anticipation_weight * auxiliary
+                            if args.opponent_weight:
+                                if evaluation.opponent_logits is None:
+                                    raise RuntimeError("训练缺少对手预测")
+                                targets = opponent_targets(sequence, policy.horizons, policy.opponent_costs)
+                                terms = opponent_losses(evaluation.opponent_logits, targets)
+                                loss = loss + args.opponent_weight * terms.mean()
+                                auxiliary = terms if auxiliary is None else torch.cat((auxiliary.view(1), terms))
+                        finite = torch.isfinite(loss).to(torch.int32)
+                        if world_size > 1:
+                            dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+                        if not bool(finite.item()):
+                            raise FloatingPointError(
+                                f"non-finite distributed IL loss at epoch={epoch} group={group_index} chunk={chunk_index}"
+                            )
+                        loss.backward()
+                        state = evaluation.final_state.detach()
+                    grad_norm = nn.utils.clip_grad_norm_(ddp.parameters(), args.max_grad_norm)
+                    # 图内已经反传，合并检查以减少主机同步，任何异常均阻止本步更新。
+                    finite = torch.isfinite(grad_norm)
+                    if graph_cache is not None:
+                        finite = finite & torch.isfinite(loss)
                     if not bool(finite):
                         raise FloatingPointError(
-                            f"non-finite distributed IL loss at epoch={epoch} group={group_index} chunk={chunk_index}"
-                        )
-                    loss.backward()
-                    grad_norm = nn.utils.clip_grad_norm_(ddp.parameters(), args.max_grad_norm)
-                    if not bool(torch.isfinite(grad_norm)):
-                        raise FloatingPointError(
-                            f"non-finite gradient at epoch={epoch} group={group_index} chunk={chunk_index}"
+                            f"训练损失或梯度非有限值，轮次 {epoch} 分片组 {group_index} 时间块 {chunk_index}"
                         )
                     optimizer.step()
-                    state = evaluation.final_state.detach()
                     update_step += 1
                     global_frames = local_frames
                     if world_size > 1:
@@ -1198,13 +1340,17 @@ def main() -> None:
                                 max(0.0, total_frames - processed_frames) / max(rate, 1e-9), 3
                             ),
                             "grad_norm": float(grad_norm.detach().cpu()),
-                            **({"anticipation": float(auxiliary.detach())} if auxiliary is not None else {}),
+                            **_aux_metrics(auxiliary, args),
                             **_loss_metrics(last_stats),
                         }
                         if rank == 0:
                             print(json.dumps(row, sort_keys=True), flush=True)
                             _write_json_line(log_path, row)
 
+                if average:
+                    average.update()
+                    if group_index + 1 == len(groups):
+                        average.apply()
                 torch.cuda.synchronize(device)
                 group_elapsed_s = time.perf_counter() - group_started
                 if group_frames != sum(plan.owner_frames for plan in global_group):
@@ -1217,8 +1363,10 @@ def main() -> None:
                 if rank == 0:
                     row = {
                         "event": "group_complete",
-                        "resident_bytes": resident.used if resident else 0,
-                        "resident_hits": resident.hits if resident else 0,
+                        "resident_bytes": (resident.used if resident else 0) + (graph_cache.used if graph_cache else 0),
+                        "host_bytes": graph_cache.host_used if graph_cache else 0,
+                        "training_graphs": len(graphs),
+                        "resident_hits": graph_cache.hits if graph_cache else (resident.hits if resident else 0),
                         "epoch": epoch,
                         "group": group_index,
                         "groups": len(groups),

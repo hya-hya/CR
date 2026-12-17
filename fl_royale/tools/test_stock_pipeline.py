@@ -231,10 +231,12 @@ def _native_capture_fixture(match_dict: dict, tick: int) -> dict:
     from native_runner.card_specs import build_card_catalog
 
     costs = {spec.card_id: int(spec.elixir_cost or 0) for spec in build_card_catalog().specs}
+    costs[26000107] = 4
+    level = match_dict["battle"]["lvlcap"]
     players = []
     for owner in (0, 1):
         cards = [int(row["d"]) for row in match_dict["battle"][f"deck{owner}"]["sp"]]
-        deck_rows = [{"cardId": cid, "deckSlot": slot, "level": 11} for slot, cid in enumerate(cards)]
+        deck_rows = [{"cardId": cid, "deckSlot": slot, "level": level} for slot, cid in enumerate(cards)]
         hand_rows = []
         for slot in range(4):
             cid = cards[slot]
@@ -265,6 +267,9 @@ def _native_capture_fixture(match_dict: dict, tick: int) -> dict:
         (1, "left", 3500, 25500, 3052),
         (1, "right", 14500, 25500, 3052),
     )
+    if level == 16:
+        towers = [(owner, kind, x, y, 7728 if kind == "king" else 4858)
+                  for owner, kind, x, y, _ in towers]
     objects = [
         {
             "slot": idx,

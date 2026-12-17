@@ -49,6 +49,11 @@ def mobile_module(module: str, source: str) -> tuple[str, set[str]]:
 
 
 def stage(target: Path, profile=V15) -> list[dict]:
+    from local_collection import collection
+    target.mkdir(parents=True, exist_ok=True)
+    level, cards, towers = collection(profile.apk_version == "16.635.1")
+    (target / "local_cards.py").write_text(
+        f"LEVEL = {level}\nCARDS = {cards!r}\nTOWERS = {towers!r}\n", encoding="utf-8")
     pending = list(ROOT_MODULES)
     seen = set()
     manifest = []
@@ -77,6 +82,13 @@ def stage(target: Path, profile=V15) -> list[dict]:
                  "competitive_intl/cards_global_intl.json"):
         (target / data / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SOURCE / data / name, target / data / name)
+    if profile.apk_version == "16.635.1":
+        # 本版 arenas.csv 的 Arena_L18 是奖杯之路第 32 阶，数据表索引 144。
+        # 只调整离线玩家档案，保留 AI、对战地图和锦标赛等级。
+        template = target / data / "native_match.json"
+        match = json.loads(template.read_text(encoding="utf-8"))
+        match["battle"]["avatar0"].update(arena=54000144, scr=13500)
+        template.write_text(json.dumps(match, ensure_ascii=False), encoding="utf-8")
     for source in (ROOT / "on_device/python").glob("*.py"):
         shutil.copyfile(source, target / source.name)
     package = target / "fl_royale"

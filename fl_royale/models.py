@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parent
+REPLAY_IDS = {"replay252k", "hog26_tactics"}
 DEFAULT_CATALOG = ROOT / "config/ai_catalog.json"
 
 
@@ -24,6 +25,8 @@ class LocalModel:
     deck: str
     checkpoint: Path
     sha256: str
+    replay_checkpoint: Path | None = None
+    replay_sha256: str | None = None
 
     def public(self) -> dict:
         return {key: getattr(self, key) for key in ("id", "label", "description", "deck")}
@@ -33,6 +36,13 @@ class LocalModel:
             raise FileNotFoundError(f"找不到本仓 V4 训练权重 {self.checkpoint}，可用 --checkpoint 指定")
         if not re.fullmatch(r"[0-9a-f]{64}", self.sha256) or digest(self.checkpoint) != self.sha256:
             raise ValueError(f"自训权重摘要不匹配，已拒绝加载 {self.checkpoint}")
+
+        if self.id in REPLAY_IDS:
+            path = self.replay_checkpoint
+            if path is None or not path.is_file() or path.suffix != ".pt":
+                raise FileNotFoundError(f"找不到回放模型权重 {path}")
+            if digest(path) != self.replay_sha256:
+                raise ValueError(f"回放模型权重摘要不匹配 {path}")
 
     def load(self, device: str = "cpu"):
         from native_runner.training.v4.policy_session import load_policy_v4
@@ -88,9 +98,21 @@ def read_catalog(path: Path = DEFAULT_CATALOG) -> Catalog:
             raise ValueError(f"模型 {key} 的名称或描述无效")
         if row["deck"] not in {"hog26", "mirror"} or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"]):
             raise ValueError(f"模型 {key} 的卡组或摘要无效")
+        replay = row.get("replay_checkpoint")
+        replay_sha = row.get("replay_sha256")
+        if key == "hog26_tactics" and row["deck"] != "hog26":
+            raise ValueError("速猪专精必须使用 hog26 卡组")
+        if key in REPLAY_IDS:
+            if not isinstance(replay, str) or not replay or not isinstance(replay_sha, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", replay_sha
+            ):
+                raise ValueError("回放模型需要指定回放权重和 SHA-256")
+        elif replay is not None or replay_sha is not None:
+            raise ValueError("只有回放模型支持附加回放权重")
         ids.add(key)
         models.append(LocalModel(key, row["label"], row["description"], row["deck"],
-                                 (path.parent / Path(row["checkpoint"]).expanduser()).resolve(), row["sha256"]))
+                                 (path.parent / Path(row["checkpoint"]).expanduser()).resolve(), row["sha256"],
+                                 (path.parent / Path(replay).expanduser()).resolve() if replay else None, replay_sha))
     if data.get("default") not in ids:
         raise ValueError("默认模型未列入清单")
     return Catalog(data["default"], tuple(models))

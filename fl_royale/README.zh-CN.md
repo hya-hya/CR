@@ -1,40 +1,23 @@
-# FL Royale（原版皇室战争离线对战 · 本仓自训 V4 模型）
+# FL Royale 离线对战
 
-**在 Android 真机或本机 Waydroid 上，使用 100% 皇室战争原版界面与原版 `libg.so` 引擎，完全离线挑战本仓自有数据训练的 V4 AI 模型。**
-
-- **原版界面与原版引擎。** 完整运行皇室战争原生离线大厅、原版卡组编辑（含 `USE FOR AI` 对手配卡按钮）、对手模型选择弹窗、原版战场渲染及手牌触控下牌；物理、寻路、碰撞、出牌延迟与圣水结算全部由原版 `libg.so` 引擎执行。
-- **完全离线、独立包名。** 引擎、热更资源、Python FAIR 观测与动作解码栈、ONNX Runtime Android 及本仓自训 V4 模型全部内置于独立 APK（`com.firstlight.offline`），移除 `INTERNET` 权限，无需联网、登录或后台电脑。
-- **仅使用本仓自训模型。** 模型清单位于 `config/ai_catalog.json`（也可通过 `CKPT=<权重.pt>` 覆盖），严格绑定本仓自有管线产出的 V4 `.pt` 权重并校验 SHA-256，导出时逐帧核对 PyTorch 与 ONNX Runtime 的动作及循环隐藏状态一致性。
-- **兼容 ARM64 真机与 x86_64 Waydroid。** APK 仅打包 `arm64-v8a` 原生库，既可安装在 Android 7+ ARM64 手机/平板上运行，也可在本机开启 ARM64 转译（`libndk_translation`）的 Waydroid 中直接安装游玩。
+默认对手是 **速猪 2.6 · 纯神经网络**。主包使用 16.635.1 原版引擎和本仓自训模型，无需登录或联网。ARM64 真机只需安装主包，启用 ARM64 转译的 x86_64 Waydroid 还需配套推理服务。
 
 ## 游戏内使用流程
 
-1. 启动 **FL Royale**，首次运行由 `ResourceBootstrapActivity` 自动解压校验内置 `15.535.86` 资源后进入原版离线大厅。
-2. 在 **收藏（Collection）→ 卡组（Decks）** 使用原版界面自由编辑 8 卡卡组（含 122 张支持卡牌、42 种觉醒、24 种英雄形态及 4 种塔楼部队，统一 11 级锦标赛标准）。
-3. 点击卡组页的 **USE FOR AI** 可将当前卡组保存给 AI 对手，随后可独立更换玩家自己的卡组。
-4. 点击大厅原版 **对战（Battle）** 按钮，在弹出的模型列表中选择要挑战的本仓自训 V4 模型。
-5. 使用原版手牌和战场触控下牌对战，结算后返回原版大厅；卡组、昵称与外观在设备本地自动持久化。
+1. 启动 **FL Royale**，等待内置资源校验完成并进入离线大厅。
+2. 在 **收藏 → 卡组** 编辑自己的八张牌、形态和塔楼部队。
+3. 点击大厅 **对战**，选择 **速猪 2.6 · 纯神经网络**。对手固定使用普通形态的野猪骑士、戈仑冰人、冰雪精灵、骷髅兵、火枪手、加农炮、火球和滚木，搭配公主塔。旧版保存的 AI 卡组不会覆盖这套配置。
 
 ## 快速构建与启动
 
-完整构建说明见 [构建指南](docs/build.zh-CN.md)。在仓库根目录即可使用 `./run_fl_royale.sh`：
+在 `fl_royale/build.local.json` 中将 `base_apk` 指向已核验的 16.635.1 ARM64 底包，资源从包内读取。详见[构建指南](docs/build.zh-CN.md)。在仓库根目录执行以下命令。
 
 ```bash
-# 1. 核查工具链、本仓自训权重及底包输入状态
 ./run_fl_royale.sh check
-
-# 2. 预编译本仓自训 V4 模型 ONNX、NDK 原版 C++ 桥接库与端上 Android 运行时（无需底包即可执行）
-./run_fl_royale.sh prepare --offline
-
-# 3. 准备 15.535.13 ARM64 底包与 15.535.86 热更资源（二选一）：
-#    方式 A：将原始 nulls-royale.apk（或 cr-ai-offline-cache.apk）放入 fl_royale/user-provided/nulls-royale.apk，
-#            将 15.535.86 update 目录放入 fl_royale/user-provided/runtime-update/
-#    方式 B：连接已安装 15.535.13 并更新至 15.535.86 的设备/模拟器，一键拉取并校验：
-./run_fl_royale.sh pull --serial <设备地址>
-
-# 4. 一键打包签名原版离线 APK (fl_royale/dist/fl-royale.apk)，并安装启动至本机 Waydroid（或指定设备）
-./run_fl_royale.sh
+./run_fl_royale.sh run --rebuild --offline
 ```
+
+更新模型后请用 `--rebuild` 重新生成安装包。直接运行 `./run_fl_royale.sh` 会复用已有的安装包。单独指定 `CKPT` 或 `--checkpoint` 会改用单个 V4 模型，绕过默认速猪清单。
 
 ## 代码目录
 
@@ -47,3 +30,15 @@
 | `research/mobile_inference` | 本仓自训 V4 模型 ONNX 导出、布尔算子改写与 Torch/ORT 逐帧对齐校验 |
 | `research/snapshot_bootstrap_review` | 原版引擎本地状态快照与场景启动代码 |
 | `tools` | 环境核查、原始底包离线引导补丁、设备素材拉取、热更打包与 APK 合成签名工具 |
+
+## 速猪模型与复核
+
+[模型清单](config/ai_catalog.json)只列出 `hog26_tactics`。其 `replay_checkpoint` 指向仓库内的 `artifacts/replay252k/hog26-neural-20261217/best.pt`。该模型根据原生内存中的手牌、圣水、塔血、兵力和出牌历史决定等待、选卡和落点。端上沿用 V4 观测、合法动作掩码和动作解码，速猪决策由 `Hog26Policy` 执行。
+
+2026 年 12 月 17 日的纯神经模型对冻结的上一版最强速猪进行 250 组同种子换边，446 胜、32 平、22 负，胜率 89.2%。另测 32 套留出卡组，对冻结全卡组模型取得 416/500 胜，上一版在相同排程取得 415/500 胜。这些成绩仅适用于本地 FL16 离线训练场。详见[测试与限制](../artifacts/replay252k/hog26-neural-20261217/报告.md)。
+
+局势网络使用对手已经打出的牌和时间、双方可见兵力与塔血、己方手牌和圣水。出牌门、牌种和落点都由网络打分。运行时没有手写蓄水阈值、指定进攻路线或强制法术收尾。模型仍明显偏向单路进攻，有时会在其他单位也能击毁塔时放火球。
+
+构建时校验两份训练权重的 SHA-256。可在 `dist/fl-royale.build.json` 中核对 `replay_checkpoint_sha256` 和导出文件 `replay.npz` 的摘要。启动时检查 `FirstlightLocal` 的速猪加载记录。对战中的 `Hog26` 日志记录决策次数，命令是否执行需另查原生回执和内存状态。
+
+构建后可在仓库根目录运行 `fl_royale/.venv/bin/python -m unittest fl_royale.tools.test_replay_policy`，检查固定卡组、移动端打分和动作解码。

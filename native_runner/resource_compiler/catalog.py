@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 import math
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -748,6 +749,7 @@ class EntityArchetypeCatalogV1:
         static_logic: "StaticCardLogicCatalogV1 | None" = None,
         projectile_catalog: "NativeProjectileCatalogV1 | None" = None,
         character_global_ids: Mapping[str, int] | None = None,
+        workspace_root: str | Path | None = None,
     ) -> "EntityArchetypeCatalogV1":
         scoped = {int(card_id): spec for card_id, spec in card_specs.items()}
         if static_logic is None:
@@ -779,7 +781,7 @@ class EntityArchetypeCatalogV1:
                 selected_nodes.add(target)
 
         registered_by_type = {
-            data_type: load_logic_data_global_ids(static_logic, data_type=data_type)
+            data_type: load_logic_data_global_ids(static_logic, data_type=data_type, workspace_root=workspace_root)
             for data_type in ("Character", "Projectile", "AreaEffect")
         }
         if character_global_ids is not None:

@@ -488,6 +488,22 @@ class BattleEnvironmentTests(unittest.TestCase):
         self.assertTrue(spell["row_major"][0][0])
         self.assertTrue(spell["row_major"][31][17])
 
+    def test_placement_cache_tracks_hold_slack_without_mutating_prior_masks(self) -> None:
+        env, native = _make_env()
+        observations, _ = _reset(env)
+        opening = observations[0].action_mask.placement_masks["0"]
+        self.assertTrue(opening["hold_slack_affordable"])
+        for amount in (0, 60_000):
+            native.step_mutators.append(
+                lambda state, _old, _new, value=amount: state["players"][0].update(elixirRaw=value)
+            )
+            observations, *_ = env.step({owner: ActionV1.wait(owner) for owner in (0, 1)})
+            current = observations[0].action_mask.placement_masks["0"]
+            self.assertEqual(current["hold_slack_affordable"], amount > 0)
+            self.assertTrue(opening["hold_slack_affordable"])
+            self.assertEqual(current["row_major"], opening["row_major"])
+        self.assertIs(current, opening)
+
     def test_destroyed_princess_tower_opens_only_its_live_lane_pocket(self) -> None:
         env, native = _make_env()
         observations, _ = _reset(env)
@@ -786,6 +802,39 @@ class BattleEnvironmentTests(unittest.TestCase):
             [decision_tick + 5],
         )
 
+    def test_deployment_observations_keep_only_visible_card_events(self) -> None:
+        env, _ = _make_env()
+        _reset(env)
+        env._emit_event(tick=FIRST_PLAYABLE_TICK, event_type="action_executed", owner=1, card_id=42,
+                        data={"private_to": 1})
+        env._emit_event(tick=FIRST_PLAYABLE_TICK, event_type="action_executed", owner=1, card_id=43,
+                        data={"oracle_only": True})
+        play = ActionV1.play(owner=0, hand_slot=0, grid=(8, 10), execute_offset_ticks=5,
+                             next_decision_ticks=5, action_id="event-policy")
+        observations, _, _, _, _ = env.step({0: play, 1: ActionV1.wait(1, ticks=5)},
+                                            policy_features_only=True, deployment_events_only=True)
+        for owner, obs in observations.items():
+            full = env.observe(ObservationTier.FAIR, owner=owner)
+            self.assertEqual(obs.events, tuple(e for e in full.events
+                                                if e.event_type == "action_executed" and e.card_id is not None))
+            self.assertEqual(any(e.card_id == 42 for e in obs.events), owner == 1)
+            self.assertFalse(any(e.card_id == 43 for e in obs.events))
+            self.assertTrue(any(e.data.get("action_id") == "event-policy" for e in obs.events))
+            self.assertEqual((obs.owner, obs.tick, obs.action_mask, obs.terminal, obs.truncated),
+                             (owner, full.tick, full.action_mask, full.terminal, full.truncated))
+        with self.assertRaises(ValueError):
+            env.step({}, deployment_events_only=True)
+
+    def test_deployment_observations_reject_bad_player_or_entity_overflow(self) -> None:
+        env, _ = _make_env()
+        _reset(env)
+        terminal = env.observe(ObservationTier.FAIR, owner=0).terminal
+        env.entity_limit = 0
+        self.assertTrue(env._deployment_observations((0, 1), terminal)[1].truncated)
+        env.raw_observation["players"][0]["elixirRaw"] = -1
+        with self.assertRaises(BattleEnvError):
+            env._deployment_observations((0, 1), terminal)
+
     def test_five_tick_offset_executes_before_next_policy_observation(self) -> None:
         env, native = _make_env()
         _reset(env)
@@ -813,6 +862,52 @@ class BattleEnvironmentTests(unittest.TestCase):
         ]
         self.assertEqual(len(executed), 1)
         self.assertEqual(executed[0].tick, FIRST_PLAYABLE_TICK + 5)
+
+    def test_offline_dead_king_waits_for_finalized_result(self) -> None:
+        env, native = _make_env()
+        native.offline_selfplay = True
+        native.identity = {"service": "fl16-ppo-bridge"}
+        _reset(env)
+
+        def king_down(state, _old, _new):
+            next(obj for obj in state["objects"] if (obj["x"], obj["y"]) == (9000, 3000))["hp"] = 0
+            state.update(ended=False, finalized=False, winner=None, worldResult=None, worldResultRaw=0)
+
+        def finalize(state, _old, _new):
+            state.update(ended=True, finalized=True, winner=1, worldResult=1, worldResultRaw=1)
+
+        native.step_mutators.extend([king_down, finalize])
+        wait = {owner: ActionV1.wait(owner) for owner in (0, 1)}
+        observations, rewards, terms, _, _ = env.step(wait)
+        self.assertFalse(terms["__all__"])
+        self.assertEqual(rewards, {0: 0.0, 1: 0.0})
+        for obs in observations.values():
+            self.assertFalse(obs.terminal.ended)
+            self.assertFalse(any(obs.action_mask.hand_slots))
+        observations, rewards, terms, _, _ = env.step(wait)
+        self.assertTrue(terms["__all__"])
+        self.assertEqual(rewards, {0: -1.0, 1: 1.0})
+        self.assertEqual(observations[0].terminal.reason, "native_final_result")
+
+    def test_offline_native_draw_requires_explicit_final_result(self) -> None:
+        env, native = _make_env()
+        _reset(env)
+        raw = dict(tick=6068, ended=True, finalized=True, worldResult=-1,
+                   worldResultRaw=-1, winner=None, crownsRaw=[1, 1])
+        self.assertEqual(env._terminal(raw, ()).reason, "draw_or_unexposed_tiebreak")
+        native.offline_selfplay = True
+        native.identity = {"service": "fl16-ppo-bridge"}
+        terminal = env._terminal(raw, ())
+        self.assertEqual(terminal.reason, "native_draw")
+        self.assertEqual(terminal.result_by_owner, (0.0, 0.0))
+        self.assertIsNone(terminal.winner)
+        self.assertFalse(env._terminal(dict(raw, finalized=False), ()).ended)
+        deltas = (dict(winner=0), dict(crownsRaw=[2, 1]), dict(worldResult=None))
+        for delta in deltas:
+            with self.subTest(delta=delta), self.assertRaises(BattleEnvError):
+                env._terminal({**raw, **delta}, ())
+        raw.pop("worldResultRaw")
+        self.assertEqual(env._terminal(raw, ()).reason, "draw_or_unexposed_tiebreak")
 
     def test_terminal_reward_is_zero_sum_and_crowns_follow_dead_king(self) -> None:
         env, native = _make_env()

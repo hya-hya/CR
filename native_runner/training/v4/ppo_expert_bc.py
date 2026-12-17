@@ -19,6 +19,7 @@ import time
 import torch
 import torch.distributed as dist
 
+from . import training_core
 from .cache import load_il_cache_shard
 from .imitation import ILSequenceV4, ILLossWeightsV4, imitation_loss, slice_il_sequence
 from .learning import evaluate_recurrent_sequence
@@ -150,6 +151,8 @@ def hog_gate_nll_sum(sequence, evaluation, *, scope="all", metadata=None, frame_
     nll = -evaluation.components.gate_log_prob.float()
     if nll.shape != mask.shape:
         raise ValueError("Hog gate evaluation shape mismatch")
+    if training_core.training_ops is not None:
+        return training_core.training_ops.hog_nll(nll, mask)
     return torch.where(mask, nll, torch.zeros_like(nll)).sum(), mask.sum()
 
 
@@ -530,7 +533,12 @@ def distributed_expert_bc_update_v4(
                     counts = torch.stack([getattr(loss, k) for k in COUNT_NAMES]).float()
                     # _reduce_actor_gradients averages ranks, so multiply by world.
                     # Every head is normalized by its GLOBAL valid population.
-                    objective = (means * counts / totals.clamp_min(1).float()).sum() * (coefficient * world_size)
+                    if training_core.training_ops is not None:
+                        objective = training_core.training_ops.expert_objective(
+                            means, counts, totals, coefficient * world_size
+                        )
+                    else:
+                        objective = (means * counts / totals.clamp_min(1).float()).sum() * (coefficient * world_size)
                     auxiliary_gradients = None
                     if hog_gate_weight:
                         hog_nll, local_hog_count = hog_gate_nll_sum(

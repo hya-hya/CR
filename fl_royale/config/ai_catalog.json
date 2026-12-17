@@ -1,14 +1,16 @@
 {
   "schema": "fl-royale.local-v4.v1",
-  "default": "hog26_lane4",
+  "default": "hog26_tactics",
   "models": [
     {
-      "id": "hog26_lane4",
-      "label": "2.6 速猪",
-      "description": "本机训练 · 第 9265 步",
+      "id": "hog26_tactics",
+      "label": "速猪 2.6 · 天梯后训练",
+      "description": "从终极冠军对局学习出牌时机、选牌和落点",
       "deck": "hog26",
-      "checkpoint": "../../artifacts/hog26-20261212/fast-study/lane4/checkpoint-step-00009265.pt",
-      "sha256": "8c056912e32d67da832980294ea92c3aa8daf84d2b5c8d7f1bebfc37048aa424"
+      "checkpoint": "../../artifacts/hog26-20261212/timing-20261216-102022/checkpoint-step-00009265.pt",
+      "sha256": "a8baca646f23ad967b77a8cfc82aa3abd544c55b3bd3266b057ce1851fec8f0d",
+      "replay_checkpoint": "../../artifacts/replay252k/hog26-champion-20261217/best.pt",
+      "replay_sha256": "057ad169c1ecff7fcc9dd3a3b80513f08077be38263f6bc80f2f77d485173d49"
     }
   ]
 }

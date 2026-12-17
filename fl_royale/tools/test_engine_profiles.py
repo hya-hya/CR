@@ -30,6 +30,38 @@ from package_runtime_update import DEFAULT_UPDATE, SCDB, package_update, sha256,
 from pull_device_inputs import pull_all
 
 
+class OfflineModelTest(unittest.TestCase):
+    def test_single_opponent_and_verified_replay_weights(self):
+        from dataclasses import replace
+
+        catalog = local_catalog()
+        self.assertEqual([m.id for m in catalog.models], ["hog26_tactics"])
+        model = catalog.select()
+        self.assertEqual(model.deck, "hog26")
+        model.verify()
+        with self.assertRaisesRegex(ValueError, "回放模型权重摘要不匹配"):
+            replace(model, replay_sha256="0"*64).verify()
+        self.assertNotIn("replay_checkpoint", model.public())
+
+
+class OfflineArenaTest(unittest.TestCase):
+    def test_only_v16_local_player_uses_highest_arena(self):
+        from stage_mobile_semantics import stage
+
+        template = Path("native_runner/data/native_match.json")
+        original = json.loads((ROOT.parent / template).read_text(encoding="utf-8"))
+        for profile in (V15, V16):
+            with self.subTest(version=profile.apk_version), tempfile.TemporaryDirectory() as tmp:
+                stage(Path(tmp), profile)
+                staged = json.loads((Path(tmp) / template).read_text(encoding="utf-8"))
+                if profile == V16:
+                    player = staged["battle"]["avatar0"]
+                    self.assertEqual((player["arena"], player["scr"]), (54000144, 13500))
+                    for field in ("arena", "scr"):
+                        player[field] = original["battle"]["avatar0"][field]
+                self.assertEqual(staged, original)
+
+
 class ResourceAuditTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

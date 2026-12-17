@@ -3,12 +3,12 @@ from __future__ import annotations
 
 
 class DuelPolicy:
-    def __init__(self, environment, observations, actor):
+    def __init__(self, environment, observations, actor, *, tensorizer=None):
         from native_runner.training.v4.factory import build_episode_tensorizer_v4
 
         self.actor = actor
         self.environment = environment
-        self.tensorizer = build_episode_tensorizer_v4(environment.episode_config, actor_owner=actor)
+        self.tensorizer = tensorizer if tensorizer is not None else build_episode_tensorizer_v4(environment.episode_config, actor_owner=actor)
         initial = {owner: next(p.elixir_exact for p in obs.players if p.owner == owner)
                    for owner, obs in observations.items()}
         self.observation = observations[actor]

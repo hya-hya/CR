@@ -205,3 +205,38 @@ def test_forced_play_only_overrides_gate_when_a_deploy_is_legal(monkeypatch, can
     session.decide(_observation(), force_act=True)
 
     assert session.state == ("forced" if can_deploy else "normal")
+
+
+def test_interleaved_sessions_keep_independent_recurrent_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from native_runner.training.v4.tensors import RecurrentPolicyStateV4
+
+    # 模拟 CUDA 图每次回放复用同一块输出存储，允许无显卡的 CI 检查会话隔离。
+    class SharedGraph:
+        def __init__(self):
+            self.output = RecurrentPolicyStateV4(hidden=torch.zeros(1), cell=torch.zeros(1))
+
+        def run(self, model, batch, state, episode_start):
+            self.output.hidden.copy_(state.hidden + 1)
+            self.output.cell.copy_(state.cell + 2)
+            return SimpleNamespace(actions=model.actions, next_state=self.output)
+
+    class Model(_FakeModel):
+        def initial_state(self, batch_size, *, device):
+            return RecurrentPolicyStateV4(hidden=torch.zeros(1), cell=torch.zeros(1))
+
+    monkeypatch.setattr(
+        "native_runner.training.v4.policy_session.decode_action_sequence_v4",
+        lambda *_args, **_kwargs: DecodedActionSequenceV4(owner=0),
+    )
+    model = Model()
+    graph = SharedGraph()
+    first, second = (PolicySessionV4(model, _FakeTensorizer(), device="cpu") for _ in range(2))
+    for session in (first, second):
+        session._cuda_graph = graph
+        session.start_episode(_observation(), initial_elixir={0: 6.0, 1: 6.0})
+    first.decide(_observation())
+    first.decide(_observation(95))
+    second.decide(_observation())
+    first.decide(_observation(100))
+    assert (first.state.hidden.item(), first.state.cell.item()) == (3, 6)
+    assert (second.state.hidden.item(), second.state.cell.item()) == (1, 2)

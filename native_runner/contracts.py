@@ -138,6 +138,8 @@ class FrozenMapping(Mapping[str, Any]):
 
 
 def _freeze(value: Any) -> Any:
+    if value is None or type(value) in (bool, int, str, float):
+        return value
     if isinstance(value, FrozenMapping):
         return value
     if isinstance(value, Mapping):
@@ -154,6 +156,8 @@ def frozen_mapping(value: Mapping[str, Any] | None = None) -> FrozenMapping:
 
 
 def _jsonable(value: Any) -> Any:
+    if value is None or type(value) in (bool, int, str):
+        return value
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value) and not isinstance(value, type):

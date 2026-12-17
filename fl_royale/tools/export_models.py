@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 
-from fl_royale.models import Catalog, add_model_arguments, digest, local_catalog
+from fl_royale.models import REPLAY_IDS, Catalog, add_model_arguments, digest, local_catalog
 
 BUILD = ROOT / "build"
 ASSETS = BUILD / "android-assets/firstlight"
@@ -71,6 +71,18 @@ def reusable(item, model, fingerprint):
                for name in FILES) and item["files"]["policy.onnx"] == item.get("sha256")
 
 
+def export_replay(model, directory):
+    import torch
+    from native_runner.training.replay252k.export import write_mobile_weights
+
+    path = model.replay_checkpoint
+    if path is None or digest(path) != model.replay_sha256:
+        raise ValueError("回放模型摘要不匹配")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    write_mobile_weights(state, directory / "replay.npz", tactics=model.id == "hog26_tactics")
+    return model.replay_sha256
+
+
 def prepare(catalog: Catalog, *, force=False):
     from fl_royale.research.mobile_inference.export_catalog_onnx import export
     import torch
@@ -104,10 +116,15 @@ def prepare(catalog: Catalog, *, force=False):
             prefix = f"firstlight/models/{model.id}"
             result.update(source_identity=fingerprint, asset=f"{prefix}/policy.onnx", schema_asset=f"{prefix}/schema.json",
                           binding_asset=f"{prefix}/binding.json", files={name: digest(directory / name) for name in FILES})
+            if model.id in REPLAY_IDS:
+                result["replay_checkpoint_sha256"] = export_replay(model, directory)
+                result["files"]["replay.npz"] = digest(directory / "replay.npz")
             entries.append(result)
             print(f'{model.id} · 训练步 {result["update_step"]} · 循环宽度 {result["state_width"]} · {result["sha256"]}')
         public = catalog.public()
         for item, row in zip(public["models"], entries, strict=True):
+            if "replay_checkpoint_sha256" in row:
+                item.update(replay_sha256=row["replay_checkpoint_sha256"], replay_asset_sha256=row["files"]["replay.npz"])
             item.update(step=row["update_step"], sha256=row["checkpoint_sha256"])
         write_json(stage / "ai_catalog.json", public)
         report = {"schema": "fl-royale.local-ort.v2", "input_count": 93, "output_count": 8,

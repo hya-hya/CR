@@ -137,35 +137,23 @@ def load_actor_critic_checkpoint(
     contract = payload.get("contract")
     expected_contract = checkpoint_contract(model)
     migrated_critic = False
-    if contract != expected_contract and isinstance(contract, dict):
-        # 缺失键=新增字段默认值：旧 checkpoint 里根本没有该字段，补
-        # dataclass 默认后再比——等价配置的旧档直接放行（严格加载）。
-        defaults = {
+    if contract != expected_contract:
+        if not isinstance(contract, dict) or not isinstance(contract.get("model_config"), Mapping):
+            raise ValueError("checkpoint model/catalog contract does not match")
+        # 普通加载和升级价值头都要补齐新增字段的默认值，旧权重默认无延迟偏置。
+        raw_cfg = contract["model_config"]
+        old_cfg = {
             item.name: item.default
             for item in fields(type(model.config))
             if item.default is not MISSING
         }
-        old_cfg = {**defaults, **(contract.get("model_config") or {})}
-        if old_cfg == expected_contract.get("model_config") and {
-            k: v for k, v in contract.items() if k != "model_config"
-        } == {k: v for k, v in expected_contract.items() if k != "model_config"}:
-            contract = expected_contract
-    if contract != expected_contract:
-        # daybreak Critic 升级通道：仅允许 model_config 中
-        # critic_privileged/critic_priv_dim 的旧缺省差异——新 critic 参数
-        # （priv_encoder/win_head/short_head）以初始化权重接入，其余键
-        # 必须严格一致；任何其他 contract/键差异照旧拒绝。
-        if model.config.critic_privileged and isinstance(contract, dict):
-            old_cfg = dict(contract.get("model_config") or {})
-            if not old_cfg.get("critic_privileged"):
-                old_cfg["critic_privileged"] = True
-                old_cfg.setdefault("critic_priv_dim", model.config.critic_priv_dim)
-                migrated_critic = (
-                    old_cfg == expected_contract.get("model_config")
-                    and {k: v for k, v in contract.items() if k != "model_config"}
-                    == {k: v for k, v in expected_contract.items() if k != "model_config"}
-                )
-        if not migrated_critic:
+        old_cfg.update(raw_cfg)
+        if model.config.critic_privileged and not old_cfg.get("critic_privileged"):
+            migrated_critic = True
+            old_cfg["critic_privileged"] = True
+            if "critic_priv_dim" not in raw_cfg:
+                old_cfg["critic_priv_dim"] = model.config.critic_priv_dim
+        if {**contract, "model_config": old_cfg} != expected_contract:
             raise ValueError("checkpoint model/catalog contract does not match")
     if migrated_critic:
         result = model.load_state_dict(payload["model_state_dict"], strict=False)

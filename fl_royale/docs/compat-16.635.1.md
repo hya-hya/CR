@@ -15,7 +15,7 @@
      - `GameApp::setPendingEvent` (`+0x007c79d8`) & `BadConnection::show` (`+0x008e5b28`) & `GameApp::reload` (`+0x007c74b0`)：抑制离线断网弹窗/图标与切后台重载；
      - `GameStateManager::isLocalAuthority` (`+0x011d403c`) & `GameStateManager::step` (`+0x011d3174`)：本地对局权威判定、每 5 拍采集完整 `ordinary` 观测（含 `dataGlobalId`/`shield`/`maxShield`）、消费 AI `ct=153` 出牌与 `ct=189` 技能命令、终局弹出结算；
      - `ct=153` (`+0x00e55efc`) & `ct=189` (`+0x00e57df4`) 执行钩子：核销人类玩家（owner=0）在 `player+0x248` 中的圣水预扣，防止双扣卡手。
-   - 离线大厅构建完整填充 122 张 11 级竞赛卡牌、4 种塔楼部队、7 条中性规则，支持本地卡组二进制编解码持久化。
+   - 离线大厅使用 123 张满级卡牌、4 种满级塔楼部队和 7 条中性规则，双方默认 16 级，支持本地卡组二进制编解码持久化。
 2. **端上观测与推理链路**
    - `on_device/python/mobile_fair.py` 接入 `native_runner.rich_synth.synth_rich_snapshot`，与本仓自训 V4 模型保持 100% 观测同口径。
    - `on_device/java/com/firstlight/offline/WaydroidPolicy.java` 与 `GameOrtBootstrap.java` 自动识别 `x86_64` 转译宿主走同签名 `com.firstlight.ortservice` Binder 推理，实体 ARM64 真机走进程内 `libonnxruntime.so`。
@@ -32,3 +32,11 @@
 - **原版大厅与卡组**：成功冷启 `mode=3` 原版离线大厅（122 张卡 + 4 种塔楼部队），本地卡组写入与重启恢复验证通过（`bytes=1026 consumed=1026`）。
 - **完整人机对战（第 1 局）**：点击原版 Battle 按钮弹出「选择对战 AI」→ 选定「2.6 速猪」→ 进入原版战场（`mode=4 subtype=1`）→ 20.0 TPS 满速推进 1889 拍（94.3 秒、360 步 V4 决策），AI 连续注入骷髅兵、戈仑冰人、寒冰精灵、火枪手、野猪骑士、滚木等 `ct=153` 命令并完整物化推塔；人类玩家触控选牌下兵并精确核销圣水预扣（`tick=785`, `tick=822`）；最终 0-3 自然终局并弹出结算对话框。
 - **多局循环与中途退出（第 2 局）**：点击结算弹窗「返回大厅」干净重建离线大厅（`result=1`）→ 再次点击 Battle 无缝开启第 2 局（`generation=2`）→ 对局中途按 Android Back 键弹出「退出本局？」并干净返回大厅（`Battle left generation=2`, `返回离线大厅 result=1`）。
+
+## 本地双边 PPO 训练后端（`native_runner.training.v4.offline_backend_fl16`）
+
+`fl16_backend()` 是 `--offline-backend 模块:工厂` 契约的真实 16.635.1 实现，返回 `cr-offline-ppo-v1` 身份：`engine_version=16.635.1`、`abi=arm64-v8a`、`engine_sha256=V16.libg_sha256`、`content_sha256=V16.scdb_sha256`、`offline_only=true`、`synchronous_steps=true`、`owners=[0,1]`。它不使用截图/OCR/帧缓冲；普通观测与 rich 快照都由 `ordinary` 内存帧合成。
+
+独立训练包 `com.firstlight.ppo` 通过 ADB 转发到设备本地套接字
+`localabstract:firstlight.ppo.v16`。启动、重复训练和审计见
+[离线 PPO 操作说明](../../docs/ppo-offline-166351.md)。

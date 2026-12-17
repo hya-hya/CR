@@ -100,7 +100,8 @@ class PackedShard:
     @property
     def nbytes(self) -> int:
         return sum(p.nbytes for p in self.fields.values()) + sum(
-            getattr(self.metadata, k).nbytes for k in IL_TIME_FIELDS
+            value.nbytes for k in (*IL_TIME_FIELDS, "opponent_memory")
+            if (value := getattr(self.metadata, k, None)) is not None
         )
 
     def unpack(self) -> ILCacheShardV1:

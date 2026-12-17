@@ -665,6 +665,17 @@ class BattleEnvV1:
             },
         )
 
+    def _validate_match_decks(self, match: MatchConfig) -> None:
+        try:
+            self.semantic_subset_contract.assert_deck(
+                match.deck0, form_availability=match.deck0_form_availability, label="deck0"
+            )
+            self.semantic_subset_contract.assert_deck(
+                match.deck1, form_availability=match.deck1_form_availability, label="deck1"
+            )
+        except SemanticSubsetError as error:
+            raise BattleEnvError(str(error)) from error
+
     def reset(
         self,
         config: EpisodeConfigV1 | Mapping[str, Any] | None = None,
@@ -831,15 +842,7 @@ class BattleEnvV1:
                 "directly for low-level compatibility probing."
             )
 
-        try:
-            self.semantic_subset_contract.assert_deck(
-                match.deck0, form_availability=match.deck0_form_availability, label="deck0"
-            )
-            self.semantic_subset_contract.assert_deck(
-                match.deck1, form_availability=match.deck1_form_availability, label="deck1"
-            )
-        except SemanticSubsetError as error:
-            raise BattleEnvError(str(error)) from error
+        self._validate_match_decks(match)
 
         # Final pre-mutation gate: a host-side manifest cannot identify the
         # process currently listening on the endpoint. Resident training workers
@@ -1485,17 +1488,34 @@ class BattleEnvV1:
                 )
         return result
 
+    def _uses_fl16_finalization(self) -> bool:
+        return (getattr(self.native, "offline_selfplay", False)
+                and self.native.identity.get("service") == "fl16-ppo-bridge")
+
     def _terminal(self, raw: Mapping[str, Any], towers: Sequence[TowerStateV1]) -> TerminalV1:
         kings = {item.owner: item for item in towers if item.tower_kind == "king"}
         dead_kings = [owner for owner, tower in kings.items() if not tower.active]
         finalized = raw.get("finalized", raw.get("finalizedEnded"))
+        # 离线引擎可能先将王塔扣至零，下一拍才写入胜负。只在引擎确认后结算奖励。
+        fl16 = self._uses_fl16_finalization()
+        if fl16 and finalized is not True:
+            return TerminalV1()
         ended = (bool(finalized) if finalized is not None else bool(raw.get("ended"))) or bool(dead_kings)
         if not ended:
             return TerminalV1()
         winner: int | None = None
         reason = "engine_ended"
         result_owner = raw.get("winner", raw.get("resultOwner"))
-        if result_owner in (0, 1):
+        # 离线桥的终局 -1 是显式平局，采集端仍须复读末帧并核对原生状态。
+        if fl16 and raw.get("worldResultRaw") == -1:
+            crowns = self._crowns(towers, raw)
+            if (raw.get("ended") is not True or raw.get("worldResult") != -1
+                    or raw.get("winner", False) is not None or raw.get("resultOwner") is not None
+                    or len(dead_kings) == 1 or crowns[0] != crowns[1]
+                    or raw.get("crownsRaw") != [crowns[0], crowns[1]]):
+                raise BattleEnvError("离线平局与终局状态、胜方或皇冠证据冲突")
+            reason = "native_draw"
+        elif result_owner in (0, 1):
             winner = int(result_owner)
             reason = "native_final_result"
         elif len(dead_kings) == 1:
@@ -1997,6 +2017,7 @@ class BattleEnvV1:
         effective_cost: float,
         form_code: int,
         native_form_code: int,
+        hold_slack_affordable: bool,
     ) -> Mapping[str, Any]:
         key = (
             id(base),
@@ -2006,6 +2027,7 @@ class BattleEnvV1:
             effective_cost,
             form_code,
             native_form_code,
+            hold_slack_affordable,
         )
         cached = self._runtime_placement_cache.get(key)
         if cached is not None and cached[0] is base:
@@ -2019,6 +2041,7 @@ class BattleEnvV1:
                 "effective_cost": effective_cost,
                 "form_code": form_code,
                 "native_form_code": native_form_code,
+                "hold_slack_affordable": hold_slack_affordable,
             }
         )
         if len(self._runtime_placement_cache) >= 4096:
@@ -2062,7 +2085,10 @@ class BattleEnvV1:
             item.cost_raw for item in pending_abilities
         )
         effective_elixir_raw = max(0, elixir_raw - reserved_elixir_raw)
-        if int(source.get("tick", 0)) < deadline:
+        if int(source.get("tick", 0)) < deadline or (
+            self._uses_fl16_finalization()
+            and any(t.tower_kind == "king" and not t.active for t in self._extract_towers(source))
+        ):
             result = ActionMaskV1(
                 kinds={
                     ActionKind.WAIT.value: True,
@@ -2169,19 +2195,15 @@ class BattleEnvV1:
                     effective_cost=float(runtime["effective_cost"]),
                     form_code=int(runtime["form_code"]),
                     native_form_code=int(runtime["native_form_code"]),
+                    hold_slack_affordable=bool(
+                        card.get("cost") is not None and int(card["cost"]) * 10_000 <= slack_elixir_raw
+                    ),
                 )
                 if not any(any(row) for row in entry["row_major"]):
                     legal = False
                     reasons[str(slot)] = "no_legal_placement"
-                # 缓存返回的是 frozen_mapping——hold_slack 元数据按拍变，
-                # 不能进缓存键；解包成新 dict 再写。
-                masks[str(slot)] = {
-                    **dict(entry),
-                    "hold_slack_affordable": bool(
-                        card.get("cost") is not None
-                        and int(card["cost"]) * 10_000 <= slack_elixir_raw
-                    ),
-                }
+                # 每拍重算可负担性，按布尔值区分缓存，避免重复冻结 576 格。
+                masks[str(slot)] = entry
             slots.append(legal)
         ability_candidates, ability_reasons = self._ability_action_candidates(owner, source, rich_context=rich_context)
         pending_ability_sources = {item.action.source_entity for item in pending_abilities}
@@ -2456,11 +2478,14 @@ class BattleEnvV1:
         record_trace: bool = True,
         observation_owners: Sequence[int] | None = None,
         policy_features_only: bool = False,
+        deployment_events_only: bool = False,
     ) -> tuple[dict[int, ObservationV1], dict[int, float], dict[Any, bool], dict[Any, bool], dict[Any, Any]]:
         if self._raw is None or self.episode_config is None:
             raise BattleEnvError("reset must be called before step")
         if self._terminated or self._truncated:
             raise BattleEnvError("episode is already finished; call reset")
+        if deployment_events_only and not policy_features_only:
+            raise ValueError("精简出牌观测仅用于事件策略采集")
         if observation_owners is None:
             output_owners = self.possible_agents
         else:
@@ -2833,10 +2858,13 @@ class BattleEnvV1:
                 )
             )
 
-        observations = {
-            owner: self.observe(ObservationTier.FAIR, owner=owner, policy_features_only=policy_features_only)
-            for owner in output_owners
-        }
+        if deployment_events_only:
+            observations = self._deployment_observations(output_owners, terminal)
+        else:
+            observations = {
+                owner: self.observe(ObservationTier.FAIR, owner=owner, policy_features_only=policy_features_only)
+                for owner in output_owners
+            }
         terminations: dict[Any, bool] = {0: self._terminated, 1: self._terminated, "__all__": self._terminated}
         truncations: dict[Any, bool] = {0: self._truncated, 1: self._truncated, "__all__": self._truncated}
         if policy_features_only:
@@ -4603,6 +4631,38 @@ class BattleEnvV1:
         # disappear and later reappear, itself a visibility side channel.
         private_to = event.data.get("private_to")
         return private_to is None or int(private_to) == owner
+
+    def _deployment_observations(self, owners: Sequence[int], terminal: TerminalV1) -> dict[int, ObservationV1]:
+        """事件策略只消费已执行出牌、合法动作和终局。保留公平过滤及实体溢出检查。"""
+        raw = self.raw_observation
+        tick = self._canonical_tick(int(raw["tick"]))
+        context = self._rich_context(raw)
+        # 省去完整玩家对象时，仍须拒绝缺失的运行状态和非法手牌、圣水。
+        for owner in owners:
+            player = _player(raw, owner)
+            hand = player.get("hand", ())
+            slots = {int(card["handIndex"]) for card in hand}
+            if (self._action_player_runtime(owner, raw, context) is None
+                    or not 0 <= int(player["elixirRaw"]) <= 100_000
+                    or len(slots) != len(hand) or not slots.issubset(range(4))
+                    or len(player.get("deck", ())) > 8
+                    or any(int(card["cardId"]) <= 0 for key in ("hand", "deck", "cycle") for card in player.get(key, ()))
+                    or (player.get("nextCard") is not None and int(player["nextCard"]["cardId"]) <= 0)):
+                raise BattleEnvError("事件策略的玩家运行状态或手牌异常")
+        # 特殊塔仍需检查完整的原生塔兵遥测。
+        if any(self._configured_tower_troop_id(o) in {159_000_002, 159_000_004} for o in (0, 1)):
+            self._extract_towers(raw, rich_context=context)
+        truncated = self._truncated or bool(raw.get("truncated")) or self._visible_entity_count(raw, context) > self.entity_limit
+        cutoff = max(0, tick - self.event_window_ticks)
+        events = [e for e in self._events if e.tick >= cutoff and e.event_type == "action_executed" and e.card_id is not None]
+        return {
+            owner: ObservationV1(
+                tier=ObservationTier.FAIR, owner=owner, tick=tick,
+                events=tuple(e for e in events if self._event_visible_to(e, owner)),
+                action_mask=self.action_mask(owner, raw), terminal=terminal, truncated=truncated,
+            )
+            for owner in owners
+        }
 
     def _events_for(
         self, owner: int | None, tick: int, hidden_entity_ids: frozenset[int] = frozenset()

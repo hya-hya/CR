@@ -6,7 +6,7 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"build/mobile-semantics"))
-from mobile_fair import create_match
+from mobile_fair import create_match, CARDS, LEVEL, TOWERS
 
 class LocalMatchConfigurationTest(unittest.TestCase):
     def test_independent_opponent_and_native_form_choices(self):
@@ -25,8 +25,8 @@ class LocalMatchConfigurationTest(unittest.TestCase):
         self.assertEqual([card["d"] for card in battle["deck1"]["sp"]],enemy)
         self.assertEqual(battle["deck0"]["cf"][hero_name],2)
         self.assertEqual([row.get("el",0) for row in battle["deck0"]["sp"]],[1,2,2,0,0,0,0,0])
-        self.assertEqual((battle["lvlcap"],battle["cardlvlmin"]),(11,11))
-        self.assertEqual([row["kt"] for row in battle["hbd"]],[11,11])
+        self.assertEqual((battle["lvlcap"],battle["cardlvlmin"]),(LEVEL,LEVEL))
+        self.assertEqual([row["kt"] for row in battle["hbd"]],[LEVEL,LEVEL])
         self.assertEqual((payload["cmd"],payload["evt"]),([],[]))
         # A later player edit must not alter an explicitly saved opponent deck.
         human["cards"][0]=26000002
@@ -34,6 +34,44 @@ class LocalMatchConfigurationTest(unittest.TestCase):
         human["active"][0]=0
         later=json.loads(create_match(json.dumps(human),"general",json.dumps(enemy)))
         self.assertEqual(later["battle"]["deck1"],battle["deck1"])
+
+    def test_saved_equipment_overrides_each_model_default(self):
+        human=[26000000,26000001,26000005,28000001,28000000,26000003,26000014,26000018]
+        saved={"cards":[27000000,26000014,26000010,26000021,28000000,26000038,26000030,28000011],
+               "forms":[1,2,1,0,0,0,0,0],"active":[1,2,1,0,0,0,0,0],"tower":159000002}
+        for model,default in (("replay252k","mirror"),("hog26","hog26")):
+            with self.subTest(model=model):
+                def battle(opponent):
+                    return json.loads(create_match(json.dumps(human),model,opponent,default))["battle"]
+                configured=battle(json.dumps(saved))
+                enemy=configured["deck1"]
+                self.assertEqual([row["d"] for row in enemy["sp"]],saved["cards"])
+                self.assertEqual([row.get("el",0) for row in enemy["sp"]],saved["active"])
+                self.assertEqual(enemy["sc"][0]["d"],saved["tower"])
+                restored=battle("")
+                self.assertEqual(configured["deck0"],restored["deck0"])
+                expected=human if default=="mirror" else saved["cards"]
+                self.assertEqual([row["d"] for row in restored["deck1"]["sp"]],expected)
+                self.assertEqual(restored["deck1"]["sc"][0]["d"],159000000)
+
+    @unittest.skipUnless(LEVEL == 16, "仅限 16.635.1 底包")
+    def test_full_collection_and_max_levels(self):
+        self.assertEqual(len(CARDS),123)
+        self.assertEqual(sum(bool(c["forms"] & 1) for c in CARDS.values()),43)
+        self.assertEqual(sum(bool(c["forms"] & 2) for c in CARDS.values()),26)
+        self.assertEqual(TOWERS,{159000000:15,159000001:10,159000002:7,159000004:7})
+        for i,cid in enumerate(CARDS):
+            ids=[cid]+[other for other in CARDS if other!=cid][:7]
+            tower=list(TOWERS)[i%4]
+            deck=dict(cards=ids,forms=[CARDS[c]["forms"] for c in ids],tower=tower)
+            battle=json.loads(create_match(json.dumps(deck),"replay252k"))["battle"]
+            for owner in (0,1):
+                self.assertEqual(battle["hbd"][owner]["kt"],16)
+                self.assertEqual(battle[f"avatar{owner}"]["expLevel"],75)
+                equipment=battle[f"deck{owner}"]
+                self.assertEqual(equipment["sc"][0]["l"],TOWERS[tower])
+                self.assertEqual([(r["d"], r["l"]) for r in equipment["sp"]],
+                                 [(c,CARDS[c]["level"]) for c in ids])
 
     def test_unsupported_form_and_incomplete_deck_rejected(self):
         cards=[26000000,26000001,26000005,28000001,28000000,26000003,26000014,26000018]

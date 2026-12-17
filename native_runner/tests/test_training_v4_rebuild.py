@@ -100,8 +100,11 @@ def test_unverified_expert_action_masks_every_action_head_but_keeps_value(backen
         metrics = validation_metrics(validation_sums(sequence, evaluation))
         assert metrics["gate_act_frames"] == 0 and metrics["gate_wait_frames"] == 1
         assert metrics["act_decision_nll"] is None
-        assert validation_metrics(validation_sums(
+        assert metrics["timing_nll"] is None
+        complete = validation_metrics(validation_sums(
             replace(sequence, gate_loss_mask=sequence.valid_mask), evaluation,
-        ))["gate_act_frames"] == 1
+        ))
+        assert complete["gate_act_frames"] == complete["delay_count"] == 1
+        assert complete["timing_nll"] == pytest.approx(complete["gate_nll"] + complete["delay"] / 2)
     finally:
         training_core.training_ops = previous

@@ -1104,6 +1104,7 @@ class PolicyOutputV4(TensorRecordV4):
     # daybreak Decider(top=...) candidates for the placement search.
     search_topk: Tensor | None = None
     anticipation_logits: Tensor | None = None
+    opponent_logits: Tensor | None = None
 
 
 _PADDING_VALUES = {

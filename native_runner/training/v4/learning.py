@@ -39,6 +39,7 @@ class RecurrentEvaluationV4:
     components: ActionEvaluationComponentsV4
     final_state: RecurrentPolicyStateV4
     anticipation_logits: Tensor | None = None
+    opponent_logits: Tensor | None = None
 
 
 def _validate_time_batch_mask(value: Tensor, *, time_steps: int, batch_size: int, label: str) -> None:
@@ -122,6 +123,7 @@ def evaluate_recurrent_sequence(
                 }),
                 final_state=output.next_state,
                 anticipation_logits=restore_time(output.anticipation_logits),
+                opponent_logits=restore_time(output.opponent_logits),
             )
         evaluation_observations = tuple(
             flat_observations.narrow_batch(step * batch_size, batch_size) for step in range(time_steps)

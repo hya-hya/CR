@@ -4,7 +4,11 @@
 
 构建环境：Linux（或 Windows / macOS）、Python 3.12、JDK 17，以及 Android SDK `platforms/android-34`、`build-tools/36.1.0`、`ndk/27.3.13750724`。App 内置 ONNX Runtime Android 1.30.0、Chaquopy Python 3.12 与 NumPy 1.26.2（`arm64-v8a`）。
 
-## 1. 准备 15.535.13 底包与 15.535.86 热更资源
+## 1. 准备底包
+
+默认速猪专精需要 **16.635.1 ARM64** 底包。在 `fl_royale/build.local.json` 中将 `base_apk` 指向本地 APK。构建工具默认从该包读取配套资源，详见 [16.635.1 适配记录](compat-16.635.1.md)。
+
+### 旧版 V4 配置使用的 15.535.13 底包与 15.535.86 热更资源
 
 原版 C++ 桥接层（`baseline/native_runner/probe`）绑定已核验的 **15.535.13 ARM64** 引擎与 **15.535.86** 热更数据。本构建链已内置原包离线引导补丁（`tools/patch_base_bootstrap.py`），**无需依赖外部 `FirstLight_CR` 仓库或 Windows PowerShell 脚本**，直接支持以下任一底包输入：
 
@@ -22,7 +26,9 @@
 ./run_fl_royale.sh pull --serial 127.0.0.1:16384
 ```
 
-## 2. 配置本仓自训 V4 模型
+## 2. 配置本仓自训模型
+
+默认只打包一个固定速猪对手 `hog26_tactics`。其 `checkpoint` 和 `sha256` 指定端上运行时所需的 V4 权重，`replay_checkpoint` 和 `replay_sha256` 指定负责蓄水、选牌与落点的速猪权重。两个路径都按清单所在目录解析，构建前会核验两份文件。
 
 编辑 `fl_royale/config/ai_catalog.json` 配置 1 至 16 个本仓自有管线训练的 V4 `.pt` 权重及其 SHA-256（禁止引入任何外部模型权重），或在运行时通过环境变量 `CKPT=/path/to/checkpoint.pt` / `--checkpoint` 临时指定单个自训权重。
 
@@ -46,7 +52,7 @@
 # 仅构建并签名 fl_royale/dist/fl-royale.apk（附带 fl-royale.build.json 摘要回执）
 ./run_fl_royale.sh build --offline
 
-# 构建（若尚未生成）、安装至本机 Waydroid 并直接拉起皇室战争原版离线大厅
+# 安装已构建的主包与配套服务并启动。若只更新了权重或清单，请用 ./run_fl_royale.sh run --rebuild --offline
 ./run_fl_royale.sh
 
 # 安装至指定 Android 手机或模拟器

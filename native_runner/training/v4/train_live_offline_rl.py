@@ -282,10 +282,15 @@ def fit_critic(head, data: dict, *, epochs: int, lr: float, validation: dict | N
     best_score = value_statistics(head, validation)["balanced_mae"] if validation is not None else float("inf")
     for epoch in range(1, epochs + 1):
         estimate = head(data["value"]).squeeze(-1)
-        loss = _weighted_mean(F.smooth_l1_loss(estimate, data["returns"], reduction="none"), weights)
-        if rehearsal is not None:
-            expert = head(rehearsal.value_input).squeeze(-1)
-            loss = loss + F.smooth_l1_loss(expert, rehearsal.returns)
+        expert = head(rehearsal.value_input).squeeze(-1) if rehearsal is not None else None
+        if training_core.training_ops is not None:
+            loss = training_core.training_ops.live_critic(
+                estimate, data["returns"], weights, expert, rehearsal.returns if rehearsal is not None else None
+            )
+        else:
+            loss = _weighted_mean(F.smooth_l1_loss(estimate, data["returns"], reduction="none"), weights)
+            if expert is not None:
+                loss = loss + F.smooth_l1_loss(expert, rehearsal.returns)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0, error_if_nonfinite=True)
@@ -300,6 +305,8 @@ def fit_critic(head, data: dict, *, epochs: int, lr: float, validation: dict | N
 
 
 def advantage_weights(returns: Tensor, predicted: Tensor, temperature: float) -> Tensor:
+    if training_core.training_ops is not None:
+        return training_core.training_ops.live_weights(returns, predicted, temperature, None)
     return ((returns - predicted).detach() / temperature).clamp(-1.386294361, 1.098612289).exp()
 
 
@@ -307,6 +314,8 @@ def conservative_weights(returns: Tensor, estimates: Tensor, temperature: float,
     """交叉拟合的价值估计分歧越大，越少改变该帧的行为权重。"""
     if estimates.ndim != 2 or estimates.shape[1:] != returns.shape or not estimates.shape[0]:
         raise ValueError("价值预测必须按重复次数和训练帧排列")
+    if training_core.training_ops is not None:
+        return training_core.training_ops.live_weights(returns, estimates, temperature, penalty)
     residual = returns - estimates.mean(0)
     uncertainty = estimates.std(dim=0, correction=0)
     adjusted = residual.sign() * (residual.abs() - penalty * uncertainty).clamp_min(0)
@@ -347,6 +356,8 @@ def crossfit_values(parent, train, device, *, epochs, lr, balance, repeats, seed
 
 def project_gate_gradients(act: Tensor, wait: Tensor) -> tuple[Tensor, Tensor]:
     """去掉两个分类目标相互抵消的梯度分量。"""
+    if training_core.training_ops is not None:
+        return training_core.training_ops.project_gate(act, wait)
     act_norm = act.square().sum().clamp_min(1e-12)
     wait_norm = wait.square().sum().clamp_min(1e-12)
     conflict = (act @ wait).clamp_max(0.0)
@@ -358,6 +369,12 @@ def projected_gate_update(last_layer, losses: dict, *, share: float, lr: float, 
     act = torch.cat([grad.flatten() for grad in torch.autograd.grad(losses["act_weighted"], parameters, retain_graph=True)])
     wait = torch.cat([grad.flatten() for grad in torch.autograd.grad(losses["wait_weighted"], parameters, retain_graph=True)])
     penalty = torch.cat([grad.flatten() for grad in torch.autograd.grad(losses["policy_kl"], parameters)])
+    if training_core.training_ops is not None:
+        update = training_core.training_ops.projected_update(act, wait, penalty, share, kl, lr)
+        with torch.no_grad():
+            for param, part in zip(parameters, update.split([p.numel() for p in parameters]), strict=True):
+                param.sub_(part.view_as(param))
+        return
     act, wait = project_gate_gradients(act, wait)
     direction = share * act + (1 - share) * wait + kl * penalty
     # 单一尺度保持梯度投影的方向，逐参数预条件会重新引入冲突。
@@ -378,11 +395,27 @@ def interval_action_nll(logp_wait: Tensor, ids: Tensor, steps: Tensor, count: in
 
 
 def _interval_nll(logp_wait: Tensor, ids: Tensor, steps: Tensor, count: int) -> Tensor:
+    if training_core.training_ops is not None:
+        return training_core.training_ops.interval_nll(logp_wait, ids, steps, count)
     log_wait = logp_wait.new_zeros(count).scatter_add(0, ids, logp_wait * steps)
     return -torch.log((-log_wait.expm1()).clamp_min(1e-12))
 
 
 def gate_losses(logp: Tensor, data: dict, anchor: Tensor, advantage: Tensor, interval_weight: float) -> dict:
+    if training_core.training_ops is not None:
+        keys = ("gates", "gate_weight", "act_weight", "wait_weight", "kl_weight", "interval_weight")
+        if data["interval_weight"].numel():
+            keys += ("interval_ids", "interval_steps", "interval_rows")
+        values = training_core.training_ops.gate_losses(
+            logp, {key: data[key] for key in keys}, anchor, advantage, interval_weight
+        )
+        names = ("gate_nll", "advantage_weighted_gate_nll", "policy_kl", "predicted_act_rate",
+                 "observed_act_rate", "act_nll", "wait_nll", "interval_nll", "act_weighted",
+                 "wait_weighted", "balanced_advantage_nll")
+        result = dict(zip(names, values, strict=True))
+        if not data["interval_weight"].numel():
+            result["interval_nll"] = None
+        return result
     # 未知帧在精确动作损失中的权重为零，仍可单独提供区间证据。
     truth = data["gates"].clamp_min(0)
     weights = data["gate_weight"]
@@ -512,7 +545,12 @@ def run_training(model, partitions, device: torch.device, args, *, previous_mode
             if optimizer is None:
                 projected_gate_update(candidate[-1], losses, share=share, lr=args.gate_lr, kl=args.kl)
             else:
-                loss = share * losses["act_weighted"] + (1 - share) * losses["wait_weighted"] + args.kl * losses["policy_kl"]
+                if training_core.training_ops is not None:
+                    loss = training_core.training_ops.gate_objective(
+                        losses["act_weighted"], losses["wait_weighted"], losses["policy_kl"], share, args.kl
+                    )
+                else:
+                    loss = share * losses["act_weighted"] + (1 - share) * losses["wait_weighted"] + args.kl * losses["policy_kl"]
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(candidate[-1].parameters(), 1.0)

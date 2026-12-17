@@ -68,4 +68,9 @@ def validation_metrics(stats: Tensor) -> dict[str, float | int | None]:
     for (name, count_name), (total, n) in zip(_HEADS, zip(heads[::2], heads[1::2], strict=True), strict=True):
         result[name] = total / n if n else None
         result[count_name] = int(n)
+    # 延迟只在真实出手时出现，按可信决策帧归一化。
+    result["timing_nll"] = (
+        (act_nll + wait_nll + result["delay"] * result["delay_count"]) / count
+        if result["delay_count"] else None
+    )
     return result

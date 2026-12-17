@@ -310,3 +310,21 @@ def test_placement_mapping_rejects_missing_wire_version(cards: dict[int, Any]) -
     payload.pop("version")
     with pytest.raises(ValueError, match="unsupported"):
         PlacementMaskV1.from_mapping(payload)
+
+
+@pytest.mark.parametrize("owner", [0, 1])
+@pytest.mark.parametrize("card_id", [27_000_000, 27_000_006])
+def test_cached_building_geometry_matches_world_checks(cards, owner, card_id):
+    spec = cards[card_id]
+    footprint = native_building_footprint(spec)
+    dx, dy = (v * (1 - 2 * owner) for v in footprint.model_subcell_offset)
+    obstacle = OccupiedFootprintV1(8500, 10500 if not owner else 21500, 3, 3, "building")
+    tower = OccupiedFootprintV1(4500, 6500 if not owner else 25500, 3, 3, "tower")
+    for towers, buildings in ((None, ()), (None, (obstacle,)), ((tower,), (obstacle,)), ((), ())):
+        options = dict(destroyed_enemy_princess_lanes=("left",), active_tower_footprints=towers,
+                       occupied_building_footprints=buildings)
+        mask = card_placement_mask(spec, owner, ruleset_id=RULESET_ID, **options)
+        for y, row in enumerate(mask.rows):
+            for x, allowed in enumerate(row):
+                position = ((x + .5 + dx) * 1000, (y + .5 + dy) * 1000)
+                assert allowed == card_placement_legal_world(spec, owner, position, **options)

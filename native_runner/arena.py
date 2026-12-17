@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
+from functools import lru_cache
 import math
 import re
 from typing import Iterable, Mapping, Sequence
@@ -714,6 +715,40 @@ def card_placement_legal_world(
     return terrain_walkable(cell_x, cell_y)
 
 
+def _placement_offset(owner: int, offset: tuple[float, float] | None) -> tuple[int, int]:
+    if offset is None:
+        return 0, 0
+    scale = CELL_UNITS if owner == 0 else -CELL_UNITS
+    return round(offset[0] * scale), round(offset[1] * scale)
+
+
+@lru_cache(maxsize=256)
+def _building_candidates(
+    owner: int,
+    rule: PlacementRule,
+    footprint: NativeBuildingFootprintV1,
+    lanes: tuple[str, ...],
+    towers: tuple[OccupiedFootprintV1, ...] | None,
+) -> tuple[tuple[int, int, OccupiedFootprintV1], ...]:
+    """地形、锚点和塔位不变时复用可放置格。活动建筑仍逐次检查。"""
+    dx, dy = _placement_offset(owner, footprint.model_subcell_offset)
+    candidates = []
+    for y in range(GRID_HEIGHT):
+        for x in range(GRID_WIDTH):
+            wx, wy = cell_to_world((x, y))
+            wx, wy = wx + dx, wy + dy
+            if not (0 <= wx < WORLD_WIDTH and 0 <= wy < WORLD_HEIGHT):
+                continue
+            if _exact_building_legal_world(
+                owner=owner, rule=rule, world_x=wx, world_y=wy, footprint=footprint,
+                destroyed_enemy_princess_lanes=lanes, active_tower_footprints=towers,
+                occupied_building_footprints=(),
+            ):
+                candidate = OccupiedFootprintV1(wx, wy, footprint.width_tiles, footprint.height_tiles, "candidate")
+                candidates.append((x, y, candidate))
+    return tuple(candidates)
+
+
 def card_placement_mask(
     card_spec: CardSpecV1 | Mapping[str, object],
     owner: int,
@@ -750,30 +785,37 @@ def card_placement_mask(
     footprint = native_building_footprint(card_spec, form=form) if kind == CardKind.BUILDING else None
     building_profile = building_placement_profile(card_id) if kind == CardKind.BUILDING else None
     model_subcell_offset = footprint.model_subcell_offset if footprint is not None else None
-    native_offset_sign = 1.0 if owner == 0 else -1.0
+    dx, dy = _placement_offset(owner, model_subcell_offset)
 
-    def candidate_world(x: int, y: int) -> tuple[float, float]:
+    def candidate_world(x: int, y: int) -> tuple[int, int]:
         world_x, world_y = cell_to_world((x, y))
-        if model_subcell_offset is not None:
-            world_x += int(round(model_subcell_offset[0] * native_offset_sign * CELL_UNITS))
-            world_y += int(round(model_subcell_offset[1] * native_offset_sign * CELL_UNITS))
-        return world_x, world_y
+        return world_x + dx, world_y + dy
 
-    rows = tuple(
-        tuple(
-            card_placement_legal_world(
-                card_spec,
-                owner,
-                candidate_world(x, y),
-                form=form,
-                destroyed_enemy_princess_lanes=lanes,
-                active_tower_footprints=active_tower_footprints,
-                occupied_building_footprints=occupied_building_footprints,
+    if footprint is not None and building_profile is not None and building_profile.stationary_collision_rectangle:
+        if any(item not in {"left", "right"} for item in lanes):
+            raise ValueError("destroyed princess lanes must be left or right")
+        towers = None if active_tower_footprints is None else tuple(active_tower_footprints)
+        grid = [[False] * GRID_WIDTH for _ in range(GRID_HEIGHT)]
+        if not building_profile.blocked:
+            for x, y, candidate in _building_candidates(owner, rule, footprint, lanes, towers):
+                grid[y][x] = not any(_rectangles_overlap(candidate, item) for item in occupied_building_footprints)
+        rows = tuple(map(tuple, grid))
+    else:
+        rows = tuple(
+            tuple(
+                card_placement_legal_world(
+                    card_spec,
+                    owner,
+                    candidate_world(x, y),
+                    form=form,
+                    destroyed_enemy_princess_lanes=lanes,
+                    active_tower_footprints=active_tower_footprints,
+                    occupied_building_footprints=occupied_building_footprints,
+                )
+                for x in range(GRID_WIDTH)
             )
-            for x in range(GRID_WIDTH)
+            for y in range(GRID_HEIGHT)
         )
-        for y in range(GRID_HEIGHT)
-    )
     if rule in {PlacementRule.UNKNOWN, PlacementRule.NO_TARGET, PlacementRule.ENTITY_TARGET}:
         rows = tuple(tuple(False for _ in range(GRID_WIDTH)) for _ in range(GRID_HEIGHT))
         accuracy = PlacementAccuracy.BLOCKED

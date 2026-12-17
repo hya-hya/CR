@@ -1,6 +1,8 @@
-"""只读查看 NVIDIA 显卡和当前 V4 训练进程，无需加载 PyTorch。"""
+"""只读查看 NVIDIA 显卡和当前训练进程，无需加载 PyTorch。"""
 
 import csv
+import gzip
+import zlib
 import json
 from pathlib import Path
 import shutil
@@ -31,6 +33,8 @@ def training_dir(pid):
 def _output_arg(args):
     for module, flag in (("native_runner.training.v4.train_imitation_cache", "--output-dir"),
                          ("native_runner.training.v4.train_live_offline_rl", "--out"),
+                         ("tools.train_ppo_fl16", "--out"),
+                         ("native_runner.training.replay252k.train", "--out"),
                          ("native_runner.crx_engine.re.ppo_selfplay", "--out")):
         if module in args or module.replace(".", "/") + ".py" in args or any(
                 arg.endswith("/" + module.replace(".", "/") + ".py") for arg in args):
@@ -74,7 +78,40 @@ def _ppo_report(path):
         print(f"  最近更新末批 KL {last['ppo_approx_kl']:.5f}")
 
 
+def _replay_report(directory, pending):
+    record = json.loads(pending.read_text(encoding="utf-8"))
+    counts = record["counts"]
+    identity = record["identity"]
+    target = identity.get("arena_games", identity["target"])
+    print(f"  {directory}  盘余 {shutil.disk_usage(directory).free / 2**30:.2f} GiB")
+    print(f"  全卡组 {counts.get('general_games', 0):,} 局  速猪专精 {counts['games']:,} 局次")
+    if "auxiliary_games" in counts:
+        print(f"  辅助任务补充 {counts['auxiliary_games']:,} 局次")
+    if (directory / "PAUSE").exists():
+        print("  已请求在完整更新后暂停")
+    for prefix, label in (("ppo", "PPO"), ("duel", "交叉博弈")):
+        path = directory / f"{prefix}-1.jsonl.gz"
+        if not path.is_file():
+            continue
+        # 只统计可读的完整行。追加中的压缩成员可能尚未写入尾部校验码。
+        count = 0
+        try:
+            with gzip.open(path, "rb") as stream:
+                for line in stream:
+                    if line.endswith(b"\n"):
+                        count += 1
+        except EOFError:
+            pass
+        except zlib.error as error:
+            raise ValueError("压缩日志损坏") from error
+        print(f"  {label} 已写入 {count:,}/{target:,} 局，已提交进度以断点复核为准")
+
+
 def report(directory):
+    pending = directory / "pending-arena.json"
+    if pending.is_file():
+        return _replay_report(directory, pending)
+
     rl_path = directory / "rl-progress.json"
     if rl_path.is_file():
         row = json.loads(rl_path.read_text(encoding="utf-8"))
@@ -134,7 +171,7 @@ def main():
             except (OSError, KeyError, ValueError) as error:
                 print(f"  暂时无法解析训练日志 {error}")
     if not found:
-        print("未识别到使用 GPU 的 V4 训练进程")
+        print("未识别到使用 GPU 的训练进程")
 
 
 if __name__ == "__main__":

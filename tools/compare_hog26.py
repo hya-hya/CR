@@ -34,8 +34,9 @@ _NAMES = (
     "card_accuracy",
     "card_and_cell_accuracy",
     "card_within_one_tile",
+    "delay_nll",
 )
-_ACT_METRICS = {"act_decision_nll", "card_accuracy", "card_and_cell_accuracy", "card_within_one_tile"}
+_ACT_METRICS = {"delay_nll", "act_decision_nll", "card_accuracy", "card_and_cell_accuracy", "card_within_one_tile"}
 
 
 def _chunk(model, sequence, state):
@@ -74,22 +75,29 @@ def _chunk(model, sequence, state):
     gate_lp = forced.action_components.gate_log_prob.float()
     nll = -forced.log_prob.float()
     rate = torch.where(play, gate_lp.exp(), -gate_lp.expm1())
+    delay_nll = -forced.action_components.delay_offset_log_prob.float().sum(-1)
     columns = torch.stack(
-        (valid, act, nll, nll.masked_fill(~act, 0), -gate_lp, (rate - play.float()).square(), rate, *hits.unbind(1)),
+        (valid, act, nll, nll.masked_fill(~act, 0), -gate_lp, (rate - play.float()).square(), rate,
+         *hits.unbind(1), delay_nll.masked_fill(~act, 0)),
         dim=1,
     ).masked_fill(~valid[:, None], 0)
     return columns.unflatten(0, trusted.shape).double().sum(0).cpu(), state
 
 
 def _ratios(rows: Tensor) -> dict[str, Tensor]:
-    by_name = dict(zip(_NAMES, rows.unbind(-1), strict=True))
-    return {k: by_name[k] / by_name["acts" if k in _ACT_METRICS else "frames"] for k in _NAMES[2:]}
+    # 旧逐局报告没有延迟列，仍可按原口径计算。
+    names = _NAMES[:rows.shape[-1]]
+    by_name = dict(zip(names, rows.unbind(-1), strict=True))
+    result = {k: by_name[k] / by_name["acts" if k in _ACT_METRICS else "frames"] for k in names[2:]}
+    if "delay_nll" in by_name:
+        result["timing_nll"] = (by_name["gate_nll"] + by_name["delay_nll"]) / by_name["frames"]
+    return result
 
 
 def paired_report(a: Tensor, b: Tensor, *, seed: int = 71, draws: int = 10000) -> dict:
     if draws <= 0:
         raise ValueError("整局重采样次数必须为正")
-    if a.shape != b.shape or a.ndim != 2 or a.shape[1] != len(_NAMES) or not torch.equal(a[:, :2], b[:, :2]):
+    if a.shape != b.shape or a.ndim != 2 or a.shape[1] not in (10, len(_NAMES)) or not torch.equal(a[:, :2], b[:, :2]):
         raise ValueError("两侧逐局有效样本数量不一致")
     if not torch.isfinite(a).all() or not torch.isfinite(b).all() or min(a[:, :2].sum(0)) <= 0:
         raise ValueError("统计量非有限或无有效样本")

@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from torch.distributions import Categorical
 import torch.nn.functional as F
 
+from ...match_factory import NATIVE_GAMEPLAY_END_TICK
 from . import training_core
 from .catalog import AbilityCatalogV1, CardCatalogV1, EntityArchetypeCatalogV1
 from .components import (
@@ -33,9 +34,13 @@ from .components import (
     mlp,
 )
 from .forecast import HORIZONS
+from .opponent import OpponentHead
 from .lane_encoder import LaneEncoder, PlacementEncoder, ResponseEncoder
 from .mechanics import EffectSemanticCatalogV1, MechanicProfileCatalogV1
-from .config import ModelConfigV4, UNIVERSAL_ACTION_VERSION, UNIVERSAL_OBSERVATION_VERSION, UNIVERSAL_POLICY_VERSION
+from .config import (
+    CARD_STATIC_FEATURE_NAMES, MATCH_SCALAR_NAMES, ModelConfigV4, UNIVERSAL_ACTION_VERSION, UNIVERSAL_OBSERVATION_VERSION,
+    UNIVERSAL_POLICY_VERSION,
+)
 from .decoding import ShadowCandidateLegality
 from .tensors import (
     ActionEvaluationComponentsV4,
@@ -52,6 +57,7 @@ from .tensors import (
 )
 
 
+REMAINING_TIME = MATCH_SCALAR_NAMES.index("remaining_time_over_300000ms")
 POLICY_VERSION_V4 = UNIVERSAL_POLICY_VERSION
 OBSERVATION_VERSION_V4 = UNIVERSAL_OBSERVATION_VERSION
 ACTION_VERSION_V4 = UNIVERSAL_ACTION_VERSION
@@ -279,6 +285,8 @@ class UniversalCardPolicyV4(nn.Module):
         self.delay_offset_head = mlp(
             config.decoder_hidden_dim + config.candidate_dim + 128, 256, len(config.delay_offset_ms)
         )
+        if config.delay_phase:
+            self.delay_phase_bias = nn.Parameter(torch.zeros(2, len(config.delay_offset_ms)))
         self.delay_offset_embedding = nn.Embedding(len(config.delay_offset_ms), 32)
         self.action_embedding = mlp(config.candidate_dim + 128 + 32, 256, 128)
         autoregressive_width = 128 + config.shadow_feature_dim + config.candidate_summary_dim
@@ -303,6 +311,11 @@ class UniversalCardPolicyV4(nn.Module):
             self.response_encoder = ResponseEncoder(config)
             if config.anticipation:
                 self.anticipation_head = nn.Linear(config.lstm_hidden_dim, len(HORIZONS) * catalog.vocab_size)
+            if config.opponent_prediction:
+                self.opponent_head = OpponentHead(config, catalog.vocab_size)
+                price = CARD_STATIC_FEATURE_NAMES.index("elixir_cost_over_10")
+                self.register_buffer("opponent_costs", catalog.feature_tensors()[0][:, price] * 10, persistent=False)
+            if config.anticipation or config.opponent_prediction:
                 self.register_buffer("horizons", torch.tensor(HORIZONS, dtype=torch.long), persistent=False)
             # 用零初始化的有界残差学习每张牌在当前局势下的常用落点。
             self.cell_bias = nn.Linear(128, config.board_height * config.board_width)
@@ -647,7 +660,7 @@ class UniversalCardPolicyV4(nn.Module):
         return gather_memory(memory, candidate_index[:, None])[:, 0]
 
     def _location_logits(
-        self, decoder_context: Tensor, candidate_memory: Tensor, spatial_memory: Tensor
+        self, decoder_context: Tensor, candidate_memory: Tensor, spatial_memory: Tensor, *, channels_last: bool = False,
     ) -> tuple[Tensor, Tensor]:
         if self.config.location_head_stable:
             with torch.autocast(device_type=decoder_context.device.type, enabled=False):
@@ -657,9 +670,13 @@ class UniversalCardPolicyV4(nn.Module):
                 gamma = torch.tanh(raw_gamma)
                 beta = 2.0 * torch.tanh(raw_beta)
                 conditioned = spatial_memory.float() * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
+                if channels_last:
+                    conditioned = conditioned.contiguous(memory_format=torch.channels_last)
                 raw_keys = self.location_key(conditioned)
                 key_dim = raw_keys.shape[1]
-                keys = F.layer_norm(raw_keys.permute(0, 2, 3, 1), (key_dim,)).permute(0, 3, 1, 2).contiguous()
+                keys = F.layer_norm(raw_keys.permute(0, 2, 3, 1), (key_dim,)).permute(0, 3, 1, 2)
+                if not channels_last:
+                    keys = keys.contiguous()
                 query = F.layer_norm(self.location_query(condition_input), (key_dim,))
                 scale = self.location_log_scale.float().clamp(math.log(0.25), math.log(3.0)).exp()
                 logits = scale * torch.einsum("bd,bdhw->bhw", query, keys) / math.sqrt(key_dim)
@@ -691,8 +708,17 @@ class UniversalCardPolicyV4(nn.Module):
         gathered = keys.flatten(2).gather(2, safe[:, None, None].expand(-1, keys.shape[1], 1))[:, :, 0]
         return torch.where(grid[:, None], gathered, self.no_target_embedding[None].expand_as(gathered))
 
-    def _delay_offset_logits(self, decoder_context: Tensor, candidate_memory: Tensor, target_feature: Tensor) -> Tensor:
-        return self.delay_offset_head(torch.cat((decoder_context, candidate_memory, target_feature), dim=-1))
+    def _delay_offset_logits(
+        self, decoder_context: Tensor, candidate_memory: Tensor, target_feature: Tensor, remaining_time: Tensor,
+    ) -> Tensor:
+        logits = self.delay_offset_head(torch.cat((decoder_context, candidate_memory, target_feature), dim=-1))
+        if self.config.delay_phase:
+            # 仅从当前观测恢复决策窗序号。FP16 存储的最大时钟误差小于半个决策窗。
+            windows = (1 - remaining_time.float()) * (NATIVE_GAMEPLAY_END_TICK / self.config.decision_ticks)
+            phase = windows.round().long().remainder(2)
+            # 零初始化不改变初始分布，放大偏置梯度以适配全网共享的学习率。
+            logits = logits.float() + 4 * self.delay_phase_bias.index_select(0, phase)
+        return logits
 
     def _action_embedding(self, candidate_memory: Tensor, target_feature: Tensor, delay_offset_bin: Tensor) -> Tensor:
         return self.action_embedding(
@@ -944,7 +970,9 @@ class UniversalCardPolicyV4(nn.Module):
             if forced_actions is None:
                 delay_offset_mask &= self._inference_delay_offset_mask[None]
             delay_distribution = _distribution(
-                self._delay_offset_logits(decoder_context, selected_memory, target_feature),
+                self._delay_offset_logits(
+                    decoder_context, selected_memory, target_feature, batch.match_scalars[:, REMAINING_TIME],
+                ),
                 mask=delay_offset_mask,
                 temperature=action_temperature,
                 validate=validate,
@@ -1419,6 +1447,13 @@ class UniversalCardPolicyV4(nn.Module):
         if self.training and self.config.anticipation:
             # 标签在模型外构造。只从当前循环状态预测，不向策略回传后续观测。
             output.anticipation_logits = self.anticipation_head(context.policy_context)
+        if self.config.opponent_prediction:
+            start = 1 + batch.towers.mask.shape[1] + batch.own_cards.mask.shape[1]
+            cards = batch.opponent_cards
+            output.opponent_logits = self.opponent_head(
+                context.policy_context, encoded.token_memory[:, start:start + cards.mask.shape[1]],
+                cards.card_vocab_id, cards.mask,
+            )
         return output
 
     def evaluate_encoded_action_sequence(

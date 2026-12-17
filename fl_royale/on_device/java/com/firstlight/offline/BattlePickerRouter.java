@@ -192,6 +192,11 @@ public final class BattlePickerRouter {
         }
     }
 
+    static void cancelPending() {
+        long requestId = pendingRequest.get();
+        if (requestId != 0) cancel(requestId);
+    }
+
     private static void cancel(long requestId) {
         if (!pendingRequest.compareAndSet(requestId, 0)) return;
         try {

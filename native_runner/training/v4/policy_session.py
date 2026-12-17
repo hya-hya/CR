@@ -60,7 +60,7 @@ def _copy_tensor_record_(target: object, source: object) -> None:
             raise TypeError("V4 tensor record source is not a tensor")
         if target.shape != source.shape:
             raise ValueError("V4 CUDA Graph input shape changed")
-        target.copy_(source)
+        target.copy_(source, non_blocking=True)
         return
     if is_dataclass(target):
         if type(source) is not type(target):
@@ -133,7 +133,7 @@ class _DeterministicCudaGraphV4:
         episode_start: torch.Tensor,
     ) -> PolicyOutputV4:
         fixed_batch = _fixed_cuda_graph_batch_v4(host_batch)
-        self.batch = fixed_batch.to_model_input(self.device)
+        self.batch = fixed_batch.to_model_input(self.device, non_blocking=True)
         self.state = RecurrentPolicyStateV4(hidden=state.hidden.detach().clone(), cell=state.cell.detach().clone())
         self.episode_start = episode_start.detach().clone()
 
@@ -309,8 +309,15 @@ class PolicySessionV4:
         started_ns = time.perf_counter_ns()
         if self._cuda_graph is not None and not force_act:
             output = self._cuda_graph.run(self.model, host_batch, self.state, episode_start)
+            # 同一模型的多个会话共享图输出，下一次回放前必须保留本局的独立记忆。
+            next_state = RecurrentPolicyStateV4(
+                hidden=output.next_state.hidden.clone(), cell=output.next_state.cell.clone(),
+            )
         else:
-            model_batch = host_batch.to_model_input(self.device)
+            model_batch = (
+                host_batch.to_model_input(self.device, non_blocking=True)
+                if self.device.type == "cuda" else host_batch.to_model_input(self.device)
+            )
             if force_act:
                 context = self.model.forward(model_batch, self.state, episode_start=episode_start, validate=self.validate_tensors)
                 output = self.model.act_after_preselected_act(model_batch, context, validate=self.validate_tensors)
@@ -328,40 +335,34 @@ class PolicySessionV4:
                     model_batch, self.state, episode_start=episode_start, validate=self.validate_tensors,
                     include_gate_diag=getattr(self, "gate_diag_enabled", False),
                 )
-        # gate_diag 作为 PolicyOutputV4 字段随（含图内）forward 一并产出；
-        # 开启时一次小拷贝下 CPU——不再对同输入重跑 eager act。
-        gate_diag = None
-        if getattr(self, "gate_diag_enabled", False):
-            gd = getattr(output, "gate_diag", None)
-            if gd is not None:
-                try:
-                    c = gd.to("cpu")
-                    gate_diag = {
-                        "act_allowed": bool(c.act_allowed[0].item()),
-                        "legal_candidate_count": int(
-                            c.legal_candidate_count[0].item()),
-                        "p_wait": round(float(c.probs[0, 0].item()), 4),
-                        "p_act": round(float(c.probs[0, 1].item()), 4),
-                        "gate_logit_wait": round(float(c.logits[0, 0].item()), 4),
-                        "gate_logit_act": round(float(c.logits[0, 1].item()), 4),
-                    }
-                except Exception:
-                    gate_diag = None
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            next_state = output.next_state
+        # 在同一条流上排队回传所有字段，统一等待后再读取 CPU 数据。
+        cuda = self.device.type == "cuda"
+        actions_cpu = output.actions.to("cpu", non_blocking=True) if cuda else output.actions.to("cpu")
+        win_tensor = getattr(output, "win_value", None)
+        win_cpu = (
+            win_tensor.detach().to(device="cpu", dtype=torch.float32, non_blocking=cuda)
+            if win_tensor is not None else None
+        )
+        diag = getattr(output, "gate_diag", None) if getattr(self, "gate_diag_enabled", False) else None
+        diag_cpu = diag.to("cpu", non_blocking=cuda) if diag is not None else None
+        if cuda:
+            torch.cuda.current_stream(self.device).synchronize()
         inference_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
         if self.validate_tensors:
-            output.actions.validate(self.tensorizer.config, candidate_count=int(host_batch.candidates.mask.shape[1]))
+            actions_cpu.validate(self.tensorizer.config, candidate_count=int(host_batch.candidates.mask.shape[1]))
 
-        # 动作序列一次批量下 CPU：decode/record 里 ~15 个 GPU 标量 .item() 同
-        # 步在与 Waydroid 渲染共用 GPU 时每次都会排在渲染帧后（实测生产
-        # 700-1600ms/次），单次 H2D 拷贝替代全部同步。
-        actions_cpu = output.actions.to("cpu")
-        # win_head 输出随每次 forward 产出（含图内）——紧跟 actions 的 D2H
-        # 拷贝同流下 CPU，代价 = 一次拷贝排队，不新增同步往返。
-        win_tensor = getattr(output, "win_value", None)
-        win_value = (float(win_tensor.detach().float().cpu().reshape(-1)[0].item())
-                     if win_tensor is not None else None)
+        win_value = float(win_cpu.reshape(-1)[0].item()) if win_cpu is not None else None
+        gate_diag = None
+        if diag_cpu is not None:
+            gate_diag = {
+                "act_allowed": bool(diag_cpu.act_allowed[0].item()),
+                "legal_candidate_count": int(diag_cpu.legal_candidate_count[0].item()),
+                "p_wait": round(float(diag_cpu.probs[0, 0].item()), 4),
+                "p_act": round(float(diag_cpu.probs[0, 1].item()), 4),
+                "gate_logit_wait": round(float(diag_cpu.logits[0, 0].item()), 4),
+                "gate_logit_act": round(float(diag_cpu.logits[0, 1].item()), 4),
+            }
 
         base_latency_ticks = 1
         decoded = decode_action_sequence_v4(
@@ -383,7 +384,7 @@ class PolicySessionV4:
         # Training feeds the selected semantic action into the next decision.
         # Offline inference must do exactly the same on every five-tick turn.
         self.tensorizer.record_action(actions_cpu, host_batch, row=0, validate=False)
-        self.state = output.next_state
+        self.state = next_state
         self._first_decision = False
         return PolicyDecisionV4(decoded=decoded, inference_ms=inference_ms,
                                 gate_diag=gate_diag, win_value=win_value)

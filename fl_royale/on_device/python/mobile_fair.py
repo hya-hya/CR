@@ -20,6 +20,7 @@ class CapturedNative:
     def observe(self): return self.capture["ordinary"]
 
 from fl_royale.duel_policy import DuelPolicy
+from local_cards import CARDS, LEVEL, TOWERS
 
 
 class MobileFair(DuelPolicy):
@@ -31,7 +32,10 @@ class MobileFair(DuelPolicy):
         bundle=production_semantic_bundle()
         self.native = CapturedNative(capture)
         decks = [tuple(row["cardId"] for row in player["deck"]) for player in capture["ordinary"]["players"]]
-        self.environment = BattleEnvV1(native=self.native,
+        if LEVEL == 16:
+            from local_v16 import LocalBattleEnv, local_tensorizer
+        env_type = LocalBattleEnv if LEVEL == 16 else BattleEnvV1
+        self.environment = env_type(native=self.native,
             card_catalog=bundle.native_card_catalog,semantic_subset_contract=bundle.semantic_subset_contract,
             ruleset_id=RULESET_ID,
             include_native_digest=False)
@@ -39,13 +43,14 @@ class MobileFair(DuelPolicy):
                       if match else (0,)*8 for owner in (0,1)]
         if match and any(tuple(row["d"] for row in match["battle"][f"deck{owner}"]["sp"])!=decks[owner] for owner in (0,1)):
             raise ValueError("Native deck differs from the configured local match")
-        observations, info = self.environment.reset(match_config=MatchConfig(deck0=decks[0],deck1=decks[1],king_tower_level=11,
-            seed=match["rndSeed"] if match else 1, level_cap=11, minimum_card_level=11,
+        observations, info = self.environment.reset(match_config=MatchConfig(deck0=decks[0],deck1=decks[1],king_tower_level=LEVEL,
+            seed=match["rndSeed"] if match else 1, level_cap=LEVEL, minimum_card_level=LEVEL,
             deck0_form_availability=availability[0],deck1_form_availability=availability[1],
             tower_troop0_id=match["battle"]["deck0"]["sc"][0]["d"] if match else 159000000,
             tower_troop1_id=match["battle"]["deck1"]["sc"][0]["d"] if match else 159000000),
             options={"render_mode":"native-render","decision_ticks":5,"event_driven_decisions":False})
-        super().__init__(self.environment, observations, actor)
+        tensorizer = local_tensorizer(self.environment.episode_config, actor) if LEVEL == 16 else None
+        super().__init__(self.environment, observations, actor, tensorizer=tensorizer)
 
     def observe(self, capture):
         if int(capture["tick"]) != int(self.environment.raw_observation["tick"])+5:
@@ -75,9 +80,7 @@ def prewarm():
 
 def create_match(deck_json,ai_id,opponent_json="",default_deck="mirror"):
     from native_runner.match_factory import MatchConfig
-    from native_runner.competitive_data import load_competitive_data
     import secrets
-    support={int(row["card_id"]):row for row in load_competitive_data("card_support")["supported_cards"]}
     def decode(value):
         if isinstance(value,list): value={"cards":value,"forms":[0]*8,"choices":{}}
         if not isinstance(value, dict) or not isinstance(value.get("cards"), (list, tuple)) or not isinstance(value.get("forms"), (list, tuple)):
@@ -87,9 +90,9 @@ def create_match(deck_json,ai_id,opponent_json="",default_deck="mirror"):
         cards=tuple(value["cards"])
         masks=tuple(value["forms"])
         if len(cards)!=8 or len(set(cards))!=8 or len(masks)!=8: raise ValueError("Incomplete local deck")
-        if any(card not in support or isinstance(mask,bool) or not isinstance(mask,int) or mask<0 or mask&~int(support[card]["form_availability"])
+        if any(card not in CARDS or isinstance(mask,bool) or not isinstance(mask,int) or mask<0 or mask&~int(CARDS[card]["forms"])
                for card,mask in zip(cards,masks)): raise ValueError("Unsupported local card/form")
-        names={support[card]["name"] for card in cards}
+        names={CARDS[card]["name"] for card in cards}
         choices=value.get("choices",{})
         if not isinstance(choices,dict) or any(name not in names or type(form) is not int or form not in (1,2) for name,form in choices.items()): raise ValueError("Invalid form choice")
         # Home stores every unlocked form. A match equips only its native
@@ -105,26 +108,39 @@ def create_match(deck_json,ai_id,opponent_json="",default_deck="mirror"):
         if active[0] not in (0,1) or active[1] not in (0,2) or any(active[3:]):
             raise ValueError("Equipped form is outside a native special slot")
         equipped=tuple((1<<(form-1)) if form else 0 for form in active)
-        choices={str(support[card]["name"]):form for card,form in zip(cards,active) if form}
+        choices={str(CARDS[card]["name"]):form for card,form in zip(cards,active) if form}
         tower=value.get("tower",159000000)
-        if isinstance(tower,bool) or not isinstance(tower,int) or tower not in (159000000,159000001,159000002,159000004):
+        if isinstance(tower,bool) or not isinstance(tower,int) or tower not in TOWERS:
             raise ValueError("Unsupported local tower troop")
         return cards,equipped,choices,tower
     player=json.loads(deck_json)
     human=decode(player)
-    if opponent_json:
+    if ai_id == "hog26_tactics":
+        from replay_policy import Hog26Policy
+        if LEVEL != 16:
+            raise ValueError("速猪局势模型要求 FL16 速猪卡组")
+        enemy=decode(list(Hog26Policy.deck))
+    elif opponent_json:
         enemy=decode(json.loads(opponent_json))
     elif default_deck == "hog26":
         # 觉醒、英雄、百搭槽分别装加农炮、火枪手和骷髅兵。
         hog=(27000000,26000014,26000010,26000021,28000000,26000038,26000030,28000011)
-        enemy=decode({"cards":hog,"forms":[int(support[card]["form_availability"]) for card in hog],"active":[1,2,1,0,0,0,0,0]})
+        enemy=decode({"cards":hog,"forms":[int(CARDS[card]["forms"]) for card in hog],"active":[1,2,1,0,0,0,0,0]})
     elif default_deck == "mirror": enemy=human
     else: raise ValueError("未知的模型卡组")
     payload=MatchConfig(deck0=human[0],deck1=enemy[0],deck0_form_availability=human[1],deck1_form_availability=enemy[1],
         tower_troop0_id=human[3],tower_troop1_id=enemy[3],
-        seed=secrets.randbelow(2000000000)+1,king_tower_level=11,level_cap=11,minimum_card_level=11,
+        seed=secrets.randbelow(2000000000)+1,king_tower_level=LEVEL,level_cap=LEVEL,minimum_card_level=LEVEL,
         owner0_name="Local Human",owner1_name=ai_id).to_replay_dict()
     for owner,deck in enumerate((human,enemy)):
+        if LEVEL == 16:
+            battle = payload["battle"]
+            # 经验等级 75 起国王塔达到 16 级，塔等级与账号经验等级分别写入。
+            battle[f"avatar{owner}"]["expLevel"] = 75
+            equipment = battle[f"deck{owner}"]
+            for row in equipment["sp"]:
+                row["l"] = CARDS[row["d"]]["level"]
+            equipment["sc"][0]["l"] = TOWERS[deck[3]]
         if deck[2]: payload["battle"][f"deck{owner}"]["cf"]=deck[2]
     if isinstance(player,dict) and "cosmetics" in player:
         # Cosmetics belong to the human profile, independently of AI deck copies.
@@ -153,6 +169,8 @@ class DeviceNative(CapturedNative):
         card=next(row["cardId"] for row in hand if row["handIndex"]==action.hand_index)
         receipt=json.loads(str(self.runtime.queueAction(self.generation,observed,due,action.hand_index,card,action.x,action.y,False,0,0)))
         if not receipt.get("ok"): raise RuntimeError(receipt)
+        if getattr(self,"replay",None) is not None:
+            self.replay.pending[card]=(receipt["executeTick"],action.x,action.y)
         return receipt
     def queue_ability_action_at(self,action,*,execute_in_ticks):
         from native_runner.native_types import RunnerError
@@ -171,6 +189,16 @@ def run_device_match(generation,schema_json,match_json):
     adapter.native=native
     adapter.environment.native=native
     schema=json.loads(schema_json)
+    replay=None
+    tactics = schema.get("opponentId") == "hog26_tactics"
+    if tactics:
+        from replay_policy import Hog26Policy
+        replay = Hog26Policy.load(schema["apkPath"])
+        native.replay = replay
+    elif schema.get("opponentId")=="replay252k":
+        from replay_policy import ReplayPolicy
+        replay=ReplayPolicy.load(schema["apkPath"])
+        native.replay=replay
     decisions=0
     seen_plays=set()
     seen_forms=set()
@@ -181,9 +209,26 @@ def run_device_match(generation,schema_json,match_json):
         adapter.batch=adapter.tensorizer.tensorize(adapter.observation)
         tick=adapter.observation.tick
         actions={}
+        if tactics:
+            raw = native.capture["ordinary"]
+            if raw["tick"] != tick or native.public_card_play_events_from_combat_ring:
+                raise ValueError("速猪局势模型需要同拍 FL16 原生普通帧")
+            board = replay.observe_board(raw)
+        elif replay is not None and not native.public_card_play_events_from_combat_ring:
+            replay.observe_rotation(native.capture["ordinary"]["players"],tick)
         if tick>=90:
-            inputs=adapter.ordered_inputs(schema)
-            decision=json.loads(str(runtime.infer(generation,tick,inputs)))
+            if tactics:
+                decision = replay.decide(adapter, board, raw["players"][1]["elixirRaw"])
+                if tick % 100 == 0 or decision["gate"]:
+                    log.i("FirstlightLocal", f"Hog26 tick={tick} history={replay.count-1} actions={replay.used}")
+            else:
+                inputs=adapter.ordered_inputs(schema)
+                decision=json.loads(str(runtime.infer(generation,tick,inputs)))
+            if replay is not None and not tactics:
+                before=replay.used
+                decision=replay.choose(adapter,decision)
+                if replay.used!=before:
+                    log.i("FirstlightLocal",f"Replay252k tick={tick} history={replay.count-1} actions={replay.used}")
             decoded=adapter.decode(decision)
             actions={1:decoded.actions}
             decisions+=1
@@ -193,6 +238,8 @@ def run_device_match(generation,schema_json,match_json):
         # diagnostics never become model inputs or a source of game authority.
         rich_raw = native.capture.get("rich")
         if isinstance(rich_raw, dict) and isinstance(rich_raw.get("combatEvents"), dict):
+            if replay is not None:
+                replay.observe(rich_raw["combatEvents"].get("events", ()))
             for event in rich_raw["combatEvents"].get("events", ()):
                 context=event.get("deploymentContext")
                 identity=(event.get("stateEpoch"),event["sequence"])
@@ -209,7 +256,7 @@ def run_device_match(generation,schema_json,match_json):
                     plays[owner]+=1
                     runtime.recordNativePlay(generation,owner,event["tick"],event["cardId"])
     return json.dumps({"generation":generation,"tick":adapter.observation.tick,"decisions":decisions,
-                       "native_plays":plays,"seconds":time.perf_counter()-start})
+                       "replay_actions":replay.used if replay else 0,"native_plays":plays,"seconds":time.perf_counter()-start})
 
 def validate_capture_directory(directory):
     paths=sorted(Path(directory).glob("tick-*.json"))

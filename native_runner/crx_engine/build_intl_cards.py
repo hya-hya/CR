@@ -214,7 +214,7 @@ def synthesize_global_ids(csv_dir: Path) -> int:
     return len(names)
 
 
-def build_all(csv_dir: Path, workspace: Path, out_dir: Path) -> dict:
+def build_all(csv_dir: Path, workspace: Path, out_dir: Path, *, release: str = "16.635.10") -> dict:
     from native_runner.resource_compiler.card_specs import build_card_catalog
     from native_runner.resource_compiler.card_logic import build_static_card_logic_catalog
     from native_runner.resource_compiler.effect_catalog import build_effect_catalog
@@ -287,7 +287,7 @@ def build_all(csv_dir: Path, workspace: Path, out_dir: Path) -> dict:
             "rarity": _attr(s, "Rarity"), "arena": _attr(s, "UnlockArena"),
         }
     (out_dir / "cards_global_intl.json").write_text(
-        json.dumps({"cards": cdb, "source": "intl_apk_csv_logic_16.635.10"},
+        json.dumps({"cards": cdb, "source": f"intl_apk_csv_logic_{release}"},
                    ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
     # ---- model_catalogs（intl 词表；frozen-baseline 152→122 校验旁路）----
@@ -307,7 +307,7 @@ def build_all(csv_dir: Path, workspace: Path, out_dir: Path) -> dict:
         cards, static_logic=logic, **FB)
     abilities = AbilityCatalogV1.from_card_spec_catalog(cards, **FB)
     entities = EntityArchetypeCatalogV1.from_card_specs(
-        scoped, static_logic=logic, projectile_catalog=projectiles)
+        scoped, static_logic=logic, projectile_catalog=projectiles, workspace_root=workspace)
     semantic_effects = EffectSemanticCatalogV1.from_native_catalog(
         scoped, static_logic=logic, native_effect_catalog=effects)
     mechanics = MechanicProfileCatalogV1.from_sources(
@@ -332,9 +332,7 @@ def build_all(csv_dir: Path, workspace: Path, out_dir: Path) -> dict:
             scoped, static_logic=logic, ability_specs=cards.abilities)),
         "catalogs": {k: normalize(v) for k, v in catalogs.items()},
         "catalog_ids": {k: v.catalog_id for k, v in catalogs.items()},
-        "description": "intl 16.635.10 vocab——frozen-baseline 152→122 "
-                       "分区校验旁路（require_frozen_baseline=False），"
-                       "词表=NotVisible/NotInUse 过滤后的 intl 全量。",
+        "description": f"国际服 {release} 普通模式词表，共 {len(scoped)} 张卡。",
     }
     raw = (json.dumps(model, ensure_ascii=False, indent=2) + "\n").encode()
     (out_dir / "model_catalogs.json").write_bytes(raw)

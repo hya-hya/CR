@@ -15,7 +15,9 @@ public final class AiDeckSettings {
     private AiDeckSettings() {}
 
     public static void updatePlayerDeck(String value) { playerDeck=value; }
+    public static boolean fixed(String id) { return "hog26_tactics".equals(id); }
     public static String savedDeck(Context context,String id) {
+        if(fixed(id)) return "";
         return context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString(id,"");
     }
     private static String equipmentJson(String value) throws org.json.JSONException {
@@ -35,7 +37,7 @@ public final class AiDeckSettings {
             throws org.json.JSONException {
         String equipment=equipmentJson(value);
         SharedPreferences.Editor edit=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit();
-        for(AiOpponentPicker.Choice choice:catalog.choices) edit.putString(choice.id,equipment);
+        for(AiOpponentPicker.Choice choice:catalog.choices) if(!fixed(choice.id)) edit.putString(choice.id,equipment);
         return edit.commit();
     }
     private static String summary(String value) {
@@ -56,19 +58,39 @@ public final class AiDeckSettings {
             return text.toString();
         } catch(Exception invalid) { return "卡组不可用，请重新保存"; }
     }
-    public static void show(Activity activity,AiOpponentPicker.Catalog catalog) {
+    static String status(Context context,AiOpponentPicker.Choice choice) {
+        if(fixed(choice.id)) return "固定速猪 · 公主塔";
+        if(!savedDeck(context,choice.id).isEmpty()) return "独立卡组";
+        return choice.deck.equals("hog26") ? "默认速猪" : "跟随玩家";
+    }
+    static void show(Activity activity,AiOpponentPicker.Catalog catalog,Runnable onChanged) {
+        if(catalog.choices.size()==1) {
+            edit(activity,catalog.choices.get(0),onChanged);
+            return;
+        }
         String[] labels=new String[catalog.choices.size()];
         for(int i=0;i<labels.length;i++) {
             AiOpponentPicker.Choice choice=catalog.choices.get(i);
-            labels[i]=choice.label+(savedDeck(activity,choice.id).isEmpty()?" · 默认卡组":" · 已保存独立卡组");
+            labels[i]=choice.label+" · "+status(activity,choice);
         }
         new AlertDialog.Builder(activity,android.R.style.Theme_Material_Light_Dialog_Alert)
             .setTitle("配置 AI 卡组")
-            .setItems(labels,(dialog,index) -> edit(activity,catalog.choices.get(index)))
+            .setItems(labels,(dialog,index) -> edit(activity,catalog.choices.get(index),onChanged))
             .setNegativeButton("关闭",null).show();
     }
-    private static void edit(Activity activity,AiOpponentPicker.Choice choice) {
+    private static void edit(Activity activity,AiOpponentPicker.Choice choice,Runnable onChanged) {
+        if(fixed(choice.id)) {
+            Toast.makeText(activity,"速猪专精固定使用普通形态 2.6 速猪与公主塔",Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String current=playerDeck;
+        String validated;
+        try {
+            validated=equipmentJson(current);
+        } catch(org.json.JSONException invalid) {
+            validated=null;
+        }
+        final String equipment=validated;
         String saved=savedDeck(activity,choice.id);
         String fallback=choice.deck.equals("hog26")?"默认 2.6 猪卡组":"默认跟随玩家卡组";
         String message="AI 当前使用：\n"+(saved.isEmpty()?fallback:summary(saved))+
@@ -77,18 +99,21 @@ public final class AiDeckSettings {
         AlertDialog dialog=new AlertDialog.Builder(activity,android.R.style.Theme_Material_Light_Dialog_Alert)
             .setTitle(choice.label+" · AI 卡组").setMessage(message)
             .setPositiveButton("保存当前卡组给 AI",(ignored,which) -> {
-                String equipment;
-                try {
-                    equipment=equipmentJson(current);
-                } catch(Exception invalid) { return; }
+                if(equipment==null || !current.equals(playerDeck)) {
+                    Toast.makeText(activity,"卡组已变化，请重新确认",Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 boolean ok=activity.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString(choice.id,equipment).commit();
+                if(ok) onChanged.run();
                 Toast.makeText(activity,ok?"AI 卡组已独立保存":"保存失败，请重试",Toast.LENGTH_SHORT).show();
             })
             .setNeutralButton("恢复默认",(ignored,which) -> {
                 boolean ok=activity.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().remove(choice.id).commit();
+                if(ok) onChanged.run();
                 Toast.makeText(activity,ok?"已恢复默认卡组":"保存失败，请重试",Toast.LENGTH_SHORT).show();
             }).setNegativeButton("取消",null).create();
         dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(!current.isEmpty());
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(equipment!=null);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(!saved.isEmpty());
     }
 }

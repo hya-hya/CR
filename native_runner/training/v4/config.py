@@ -324,6 +324,9 @@ class ModelConfigV4:
     # 旧权重默认走原关系网络。速猪分路编码器单独训练，不能混装旧权重。
     lane_encoder: bool = False
     anticipation: bool = False
+    opponent_prediction: bool = False
+    # 两个相邻决策窗的延迟分布可不同。旧检查点不创建相位偏置。
+    delay_phase: bool = False
 
     def with_lane_encoder(self) -> ModelConfigV4:
         """速猪专用的分路编码器，保留观测维度与动作契约。"""
@@ -348,7 +351,7 @@ class ModelConfigV4:
             raise ValueError("V4 card sets are frozen at 8 own and 9 opponent rows")
         if self.delay_offset_ms != (0, 50, 100, 150, 200):
             raise ValueError("V4 delay offsets are frozen at 0..200 ms in 50 ms steps")
-        if self.anticipation and not self.lane_encoder:
+        if (self.anticipation or self.opponent_prediction) and not self.lane_encoder:
             raise ValueError("后续出牌预测只用于分路模型")
         if self.token_dim != self.group_dim:
             raise ValueError("group_dim and token_dim must match")

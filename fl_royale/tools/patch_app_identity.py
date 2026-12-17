@@ -16,7 +16,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoded", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--ppo", action="store_true", help="使用独立的离线训练包名")
     args = parser.parse_args()
+    package = "com.firstlight.ppo" if args.ppo else PACKAGE
+    label = "FL PPO" if args.ppo else APP_LABEL
     decoded = args.decoded.resolve()
     decoded.relative_to((ROOT / "build").resolve())
     if not args.receipt:
@@ -29,22 +32,23 @@ def main():
         raise ValueError("Expected the patched local app before identity isolation")
     # Class names/JNI entry points stay unchanged. Android package, provider
     # authorities and task affinities must all move together for coexistence.
-    text = text.replace(OLD, PACKAGE)
+    text = text.replace(OLD, package)
     text, count = re.subn(r'(<application\b[^>]*\bandroid:label=)"[^"]*"',
-                         lambda match: match.group(1) + '"' + APP_LABEL + '"', text)
+                         lambda match: match.group(1) + '"' + label + '"', text)
     if count != 1:
         raise ValueError("Application label anchor changed")
     text, count = re.subn(r'(<application\b[^>]*\bandroid:icon=)"[^"]*"', r'\1"@android:drawable/ic_media_play"', text)
     if count != 1:
         raise ValueError("Application icon anchor changed")
     # The independent offline app must not compete for the original deep link.
-    text = text.replace('android:scheme="nullsroyale"', 'android:scheme="firstlight-offline"')
+    scheme = "firstlight-ppo" if args.ppo else "firstlight-offline"
+    text = text.replace('android:scheme="nullsroyale"', f'android:scheme="{scheme}"')
     result = ET.fromstring(text)
-    if (result.get("package") != PACKAGE or OLD in text
-            or result.find("application").get(ANDROID + "label") != APP_LABEL):
+    if (result.get("package") != package or OLD in text
+            or result.find("application").get(ANDROID + "label") != label):
         raise ValueError("Original application identity remains in manifest")
     manifest.write_text(text, encoding="utf-8")
-    receipt = {"schema": "firstlight-app-identity.v1", "package": PACKAGE, "label": APP_LABEL,
+    receipt = {"schema": "firstlight-app-identity.v1", "package": package, "label": label,
                "original_package_preserved": OLD,
                "icon_resource": "@android:drawable/ic_media_play",
                "provider_authorities": [p.get(ANDROID + "authorities") for p in result.findall("application/provider")]}

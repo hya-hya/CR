@@ -33,6 +33,8 @@ class ILSequenceV4:
     value_loss_mask: Tensor | None = None
     sequence_id: str = ""
     natural_time: bool = True
+    # 训练专用原始对手标签，独立于观测和动作记录。
+    opponent_memory: Tensor | None = None
 
     @property
     def time_steps(self) -> int:
@@ -60,6 +62,10 @@ class ILSequenceV4:
         elif any(item.batch_size != batch_size for item in self.observations):
             raise ValueError("IL observation batch size changed within a sequence")
         shape = (time_steps, batch_size)
+        if self.opponent_memory is not None and (
+            self.opponent_memory.shape != (*shape, 9) or self.opponent_memory.dtype != torch.long
+        ):
+            raise ValueError("对手内存标签必须为 int64 [T,B,9]")
         for value, label in ((self.episode_start, "episode_start"), (self.valid_mask, "valid_mask")):
             if value.dtype != torch.bool or tuple(value.shape) != shape:
                 raise ValueError(f"IL {label} must be bool [T,B]")
@@ -86,7 +92,10 @@ class ILSequenceV4:
             self,
             observations=tuple(item.to_model_input(device) for item in self.observations),
             actions=tuple(item.to(device) for item in self.actions),
-            **{name: None if (value := getattr(self, name)) is None else value.to(device) for name in IL_TIME_FIELDS},
+            **{
+                name: None if (value := getattr(self, name)) is None else value.to(device)
+                for name in (*IL_TIME_FIELDS, "opponent_memory")
+            },
         )
 
 
@@ -114,6 +123,13 @@ def _collate_il_sequences(sequences: Sequence[ILSequenceV4], *, pad: bool) -> IL
             padded.append(value)
         time_tensors[name] = torch.cat(padded, dim=1)
 
+    if any(s.opponent_memory is not None for s in sequences):
+        rows = []
+        for s in sequences:
+            if s.opponent_memory is None:
+                raise ValueError("同一批次不能混用公开估计与对手内存标签")
+            rows.append(F.pad(s.opponent_memory, (0, 0, 0, 0, 0, time_steps - s.time_steps), value=-1))
+        time_tensors["opponent_memory"] = torch.cat(rows, dim=1)
     records = {
         name: TimeMajorRecords.join([getattr(sequence, name) for sequence in sequences])
         if not pad and all(isinstance(getattr(sequence, name), TimeMajorRecords) for sequence in sequences)
@@ -154,7 +170,10 @@ def slice_il_sequence(sequence: ILSequenceV4, start: int, stop: int) -> ILSequen
         sequence,
         observations=sequence.observations[start:stop],
         actions=sequence.actions[start:stop],
-        **{name: None if (value := getattr(sequence, name)) is None else value[start:stop] for name in IL_TIME_FIELDS},
+        **{
+            name: None if (value := getattr(sequence, name)) is None else value[start:stop]
+            for name in (*IL_TIME_FIELDS, "opponent_memory")
+        },
         sequence_id=f"{sequence.sequence_id}[{start}:{stop}]",
     )
 
@@ -167,6 +186,13 @@ class ILLossWeightsV4:
     delay: float = 1.0
     continue_action: float = 1.0
     value: float = 1.0
+
+    @classmethod
+    def for_timing(cls, weight: float):
+        """同时调整出手门和延迟，保留其余监督。"""
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError("时机权重须为有限正数")
+        return cls(gate=weight, delay=weight)
 
     def __post_init__(self) -> None:
         if any(

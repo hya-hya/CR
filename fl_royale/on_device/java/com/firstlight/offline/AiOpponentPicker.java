@@ -177,7 +177,8 @@ public final class AiOpponentPicker {
                 if (text != null) text.setTextColor(0xff161616);
                 android.widget.TextView description = view.findViewById(android.R.id.text2);
                 if (description != null) {
-                    description.setText(catalog.choices.get(position).description);
+                    Choice choice = catalog.choices.get(position);
+                    description.setText(choice.description + " · " + AiDeckSettings.status(activity, choice));
                     description.setTextColor(0xff666666);
                     description.setTextSize(14);
                 }
@@ -207,6 +208,15 @@ public final class AiOpponentPicker {
                 if (!chosen[0]) onCancelled.run();
             });
         }
+        if (catalog.choices.size() == 1 && AiDeckSettings.fixed(catalog.defaultId)) {
+            dialog.show();
+            return;
+        }
+        // 配卡期间保留对战请求，只有关闭对手列表才取消。
+        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "配置 AI 卡组",
+                (android.content.DialogInterface.OnClickListener) null);
         dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->
+                AiDeckSettings.show(activity, catalog, adapter::notifyDataSetChanged));
     }
 }

@@ -63,6 +63,11 @@ def load_models() -> list[dict[str, object]]:
             path = f"firstlight/models/{key}/{name}"
             if entry[field] != path or entry["files"][name] != digest(ASSETS / path):
                 raise ValueError(f"端上推理文件校验失败 {name}")
+        if key in ("replay252k", "hog26_tactics"):
+            if (entry["files"].get("replay.npz") != digest(ASSETS / f"firstlight/models/{key}/replay.npz")
+                    or row["replay_sha256"] != entry["replay_checkpoint_sha256"]
+                    or row["replay_asset_sha256"] != entry["files"]["replay.npz"]):
+                raise ValueError("回放权重摘要不一致")
     return catalog["models"]
 
 
@@ -140,6 +145,7 @@ def patch(decoded: pathlib.Path, smoke_decoded: pathlib.Path) -> dict[str, objec
     aar = BUILD / "tools/onnxruntime-android-1.30.0.aar"
     models = load_models()
     files = [model[key] for model in models for key in ("asset", "schema_asset", "binding_asset")]
+    files.extend(f"firstlight/models/{model['id']}/replay.npz" for model in models if "replay.npz" in model["files"])
     files.append("firstlight/ai_catalog.json")
     with zipfile.ZipFile(aar) as archive:
         native_entries = {}

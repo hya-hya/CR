@@ -24,7 +24,8 @@ public final class LocalBattleRuntime {
     private static final ExecutorService worker=Executors.newSingleThreadExecutor(task -> {
         Thread thread=new Thread(task,"firstlight-local-battle"); thread.setDaemon(true); return thread;
     });
-    private static Activity activity;
+    private static volatile Activity activity;
+    private static boolean callbacksRegistered;
     private static Context application;
     private static PyObject module;
     private static String schema;
@@ -36,18 +37,21 @@ public final class LocalBattleRuntime {
     private static AlertDialog resultDialog, leaveDialog, renameDialog;
 
     public static void start(Context context) {
-        if(!started.compareAndSet(false,true)) return;
-        if(context instanceof Activity) activity=(Activity)context;
+        if(!(context instanceof Activity) || context==activity) return;
+        if(activity!=null) detach(activity);
+        activity=(Activity)context;
         nativeAttach();
-        if(activity!=null) activity.getApplication().registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+        if(!callbacksRegistered) activity.getApplication().registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
             public void onActivityCreated(Activity value,android.os.Bundle state) {}
             public void onActivityStarted(Activity value) {}
             public void onActivityResumed(Activity value) { if(value==activity) nativeSetForeground(true); }
             public void onActivityPaused(Activity value) { if(value==activity) nativeSetForeground(false); }
             public void onActivityStopped(Activity value) {}
             public void onActivitySaveInstanceState(Activity value,android.os.Bundle state) {}
-            public void onActivityDestroyed(Activity value) {}
+            public void onActivityDestroyed(Activity value) { detach(value); }
         });
+        callbacksRegistered=true;
+        if(!started.compareAndSet(false,true)) return;
         Context app=context.getApplicationContext();
         application=app;
         // 推迟至 GameApp.onCreate/createGameMain 返回后再启动 Chaquopy ARM64 线程，
@@ -59,13 +63,45 @@ public final class LocalBattleRuntime {
                 Python py=Python.getInstance();
                 py.getModule("os").get("environ").callAttr("__setitem__","OPENBLAS_NUM_THREADS","1");
                 module=py.getModule("mobile_fair");
-                module.callAttr("prewarm");
                 String fixture=module.callAttr("create_match","[26000000,26000001,26000005,28000001,28000000,26000003,26000014,26000018]",PolicyModelCatalog.DEFAULT_ID).toString();
                 homeFixture=withPlayerName(fixture,playerName());
                 nativeBootReady(homeFixture);
                 Log.i(TAG,"Offline runtime ready ms="+(System.nanoTime()-began)/1e6);
-            } catch(Throwable error) { Log.e(TAG,"Offline bootstrap failed",error); showResult(0,-2); }
+                if ("com.firstlight.ppo".equals(app.getPackageName())) return;
+                try {
+                    module.callAttr("prewarm");
+                } catch(Exception error) {
+                    Log.w(TAG,"AI 预加载失败，对战时重新加载",error);
+                }
+                if (AiDeckSettings.fixed(PolicyModelCatalog.DEFAULT_ID)) {
+                    py.getModule("replay_policy").get("Hog26Policy").callAttr("load",app.getPackageResourcePath());
+                    Log.i(TAG,"Hog26 已校验并加载速猪局势模型");
+                } else if ("replay252k".equals(PolicyModelCatalog.DEFAULT_ID)) {
+                    try {
+                        py.getModule("replay_policy").get("ReplayPolicy").callAttr("load",app.getPackageResourcePath());
+                        Log.i(TAG,"Replay252k ready");
+                    } catch (Exception e) {
+                        Log.e(TAG,"Replay252k preload failed",e);
+                    }
+                }
+            } catch(Throwable error) { started.set(false); Log.e(TAG,"Offline bootstrap failed",error); showResult(0,-2); }
         }), 800);
+    }
+
+    private static void detach(Activity value) {
+        if(value!=activity) return;
+        activity=null;
+        long generation=activeGeneration;
+        if(generation!=0) {
+            abandonedGeneration=generation;
+            activeGeneration=0;
+            nativeAbort(generation);
+        }
+        BattlePickerRouter.cancelPending();
+        updatePlayerDeck("");
+        for(AlertDialog dialog:new AlertDialog[]{resultDialog,leaveDialog,renameDialog})
+            if(dialog!=null && dialog.isShowing()) dialog.dismiss();
+        resultDialog=leaveDialog=renameDialog=null;
     }
 
     public static void prepareMatch(long request,String aiId,String deck) {
@@ -74,8 +110,9 @@ public final class LocalBattleRuntime {
                 GameOrtBootstrap.PolicyLease selected=GameOrtBootstrap.acquire();
                 if(selected.policy==null || !aiId.equals(selected.aiId) || !GameOrtBootstrap.isCurrent(selected))
                     throw new IllegalStateException("Selected policy changed");
-                String opponent=AiDeckSettings.savedDeck(activity,aiId);
-                schema=selected.policy.schemaJson();
+                String opponent=AiDeckSettings.savedDeck(application,aiId);
+                schema=new JSONObject(selected.policy.schemaJson())
+                        .put("opponentId",aiId).put("apkPath",application.getPackageResourcePath()).toString();
                 String defaultDeck=null;
                 String opponentName=null;
                 for(AiOpponentPicker.Choice choice:AiOpponentPicker.readCatalog(application.getAssets()).choices)
@@ -137,6 +174,7 @@ public final class LocalBattleRuntime {
         Activity current=activity;
         if(current==null || current.isFinishing()) return;
         current.runOnUiThread(() -> {
+            if(current!=activity || current.isDestroyed()) return;
             if(generation!=0 && (generation!=activeGeneration || generation==abandonedGeneration)) return;
             if(resultDialog!=null && resultDialog.isShowing()) return;
             if(leaveDialog!=null) leaveDialog.dismiss();
@@ -180,11 +218,16 @@ public final class LocalBattleRuntime {
         Activity current=activity;
         if(current==null || current.isFinishing()) return;
         current.runOnUiThread(() -> {
+            if(current!=activity || current.isDestroyed()) return;
             String message;
             try {
                 AiOpponentPicker.Catalog catalog=AiOpponentPicker.readCatalog(current.getAssets());
+                if(catalog.choices.size()==1 && AiDeckSettings.fixed(catalog.defaultId)) {
+                    android.widget.Toast.makeText(current,"速猪专精固定使用 2.6 速猪",android.widget.Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 boolean saved=AiDeckSettings.saveForAll(current,catalog,deck);
-                message=saved?"全部 AI 已使用当前卡组":"保存失败，请重试";
+                message=saved?"可配卡的 AI 已使用当前卡组":"保存失败，请重试";
                 if(saved) Log.i(TAG,"AI deck saved for all models count="+catalog.choices.size()+
                     " deck="+AiDeckSettings.savedDeck(current,catalog.defaultId));
             } catch(org.json.JSONException invalid) {
@@ -216,6 +259,7 @@ public final class LocalBattleRuntime {
         Activity current=activity;
         if(current==null || current.isFinishing()) return;
         current.runOnUiThread(() -> {
+            if(current!=activity || current.isDestroyed()) return;
             if(activeGeneration!=0 || renameDialog!=null && renameDialog.isShowing()) return;
             EditText input=new EditText(current);
             input.setSingleLine(true);
@@ -251,6 +295,7 @@ public final class LocalBattleRuntime {
                     } catch(Throwable error) {
                         Log.e(TAG,"Local rename failed",error);
                         current.runOnUiThread(() -> {
+            if(current!=activity || current.isDestroyed()) return;
                             input.setError("保存失败，请重试");
                             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);

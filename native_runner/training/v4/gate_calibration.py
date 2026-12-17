@@ -10,6 +10,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from . import training_core
 from .imitation import ILSequenceV4
 from .learning import RecurrentEvaluationV4
 from .model import UniversalCardPolicyV4
@@ -46,10 +47,11 @@ def fit_gate(rows: Tensor, *, affine: bool) -> GateCalibration:
         [params], max_iter=70, line_search_fn="strong_wolfe", tolerance_grad=1e-9,
     )
 
+    ops = training_core.cpp_ops()
+
     def closure() -> Tensor:
         optimizer.zero_grad()
-        logits = x * params[1].exp() + params[0] if affine else x + params[0]
-        loss = F.binary_cross_entropy_with_logits(logits, label)
+        loss = ops.calibration_loss(x, label, params, affine)
         loss.backward()
         return loss
 

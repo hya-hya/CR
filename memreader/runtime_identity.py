@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import stat
+import struct
 from zipfile import BadZipFile, ZipFile
 
 from memreader.evidence_json import read_evidence
@@ -18,13 +19,29 @@ PACKAGE = "com.supercell.clashroyale"
 ABI = "x86_64"
 # 训练场和采集器的原生布局绑定仓库已核对的 16.635 构建。安装更新不能自动更新布局。
 SUPPORTED_ENGINE_SHA256 = "03669ed7d50c81627262ed846f3d45e85a5a02c480219979a64d48c7fb3a2a77"
+# 只记录原签名架构分包中的引擎来源。采集器和训练场的布局仍需分别实测。
+ENGINE_16_635_1_SHA256 = "c4721bd90f46fd1709e9dc498e286462ad88cf817ec645c5749f0aa445fd6539"
+ENGINE_16_635_7_SHA256 = "beb5ff197394a1ab5c21f7cc28f5511fc896bd1e9301de66d9d8ab003e98ad6b"
+_ENGINE_VERSIONS = {ENGINE_16_635_1_SHA256: "16.635.1", ENGINE_16_635_7_SHA256: "16.635.7"}
 _RUNTIME_LIBS = frozenset({"linker64", "libc.so", "libdl.so", "libm.so"})
 _BUILD_PROPS = ("/system/build.prop", "/vendor/build.prop")
 
 
+def engine_status(identity: dict) -> dict:
+    digest = identity.get("engine_sha256")
+    return {
+        "engine_version": _ENGINE_VERSIONS.get(digest) if isinstance(digest, str) else None,
+        "supported_engine": digest == SUPPORTED_ENGINE_SHA256,
+        "expected_engine_sha256": SUPPORTED_ENGINE_SHA256,
+    }
+
+
 def require_supported_engine(identity: dict) -> None:
-    if identity.get("engine_sha256") != SUPPORTED_ENGINE_SHA256:
-        raise ValueError(f"当前引擎与 16.635 采集器和训练场布局不兼容，未经核验的引擎摘要：{identity.get('engine_sha256')}")
+    status = engine_status(identity)
+    if not status["supported_engine"]:
+        version = status["engine_version"] or "未知版本"
+        raise ValueError(f"引擎 {version} 与已核验的采集器和训练场布局不兼容，"
+                         f"实际摘要 {identity.get('engine_sha256')}，预期摘要 {status['expected_engine_sha256']}")
 
 
 def _stamp(info: os.stat_result) -> tuple:
@@ -89,8 +106,6 @@ def installed_client(app_dir: Path, engine: Path) -> dict:
 def _content_snapshot(root: Path) -> dict[Path, tuple]:
     if root.is_symlink():
         raise ValueError("热更目录不能是符号链接")
-    if not (root / "assets.scdb").is_file():
-        raise ValueError("找不到实际客户端的热更资源库 assets.scdb")
 
     def fail(error):
         raise error
@@ -112,9 +127,43 @@ def _content_snapshot(root: Path) -> dict[Path, tuple]:
     return files
 
 
-def _content_hash(root: Path) -> str:
+@lru_cache(maxsize=8)
+def _stock_resources(pack: Path, stamp: tuple, fingerprint: Path, fingerprint_stamp: tuple):
+    """出厂模式下，客户端将清单重序列化，资源库直接映射自安装分包。"""
+    with pack.open("rb") as stream, ZipFile(stream) as archive:
+        for key in ("assets/assets.scdb", "assets/fingerprint.json"):
+            if archive.namelist().count(key) != 1:
+                raise ValueError(f"资源分包条目缺失或重复：{key}")
+        embedded = archive.read("assets/fingerprint.json")
+        listing = read_evidence(fingerprint)
+        if not isinstance(listing, dict) or not listing.get("files") or listing != json.loads(embedded):
+            raise ValueError("客户端资源清单与安装分包不一致")
+        db = archive.getinfo("assets/assets.scdb")
+        if db.compress_type != 0 or not db.file_size:
+            raise ValueError("出厂资源库缺失或不可直接映射")
+        stream.seek(db.header_offset + 26)
+        data_start = db.header_offset + 30 + sum(struct.unpack("<HH", stream.read(4)))
+        with archive.open(db) as source:
+            db_hash = file_digest(source, "sha256").hexdigest()
+        if _stamp(os.fstat(stream.fileno())) != stamp or _stamp(fingerprint.stat()) != fingerprint_stamp:
+            raise ValueError("读取出厂资源期间文件发生变化")
+    return data_start, data_start + db.file_size, db_hash, sha256(embedded).hexdigest()
+
+
+def _content_hash(root: Path, *, pack: Path | None = None, mapped_ranges=None) -> str:
     snapshot = _content_snapshot(root)
     files = {path.relative_to(root).as_posix(): _file_hash(path, stamp) for path, stamp in snapshot.items()}
+    if "assets.scdb" not in files:
+        if pack is None or set(files) != {"fingerprint.json"}:
+            raise ValueError("找不到实际客户端的热更资源库 assets.scdb")
+        current = root / "fingerprint.json"
+        stamp = _stamp(pack.stat())
+        start, end, db_hash, listing_hash = _stock_resources(pack, stamp, current, snapshot[current])
+        if mapped_ranges is not None and not any(a <= start and b >= end for a, b in mapped_ranges):
+            raise ValueError("未核验到完整的出厂资源库映射")
+        if _stamp(pack.stat()) != stamp:
+            raise ValueError("读取出厂资源期间安装分包发生变化")
+        files.update({"apk:assets/assets.scdb": db_hash, "apk:assets/fingerprint.json": listing_hash})
     if snapshot != _content_snapshot(root):
         raise ValueError("读取指纹期间热更资源发生变化")
     return _digest(files)
@@ -154,6 +203,8 @@ def process_runtime(pid: int, *, proc: Path = Path("/proc")) -> dict:
         raise ValueError("目标进程不是国际服客户端主进程")
     mappings = {name: set() for name in _RUNTIME_LIBS | {"libg.so"}}
     mapped_apks = {}
+    asset_ranges = []
+    pack_name = "split_install_time_asset_pack.apk"
     for line in (proc_pid / "maps").read_text(encoding="utf-8").splitlines():
         parts = line.split(maxsplit=5)
         if len(parts) != 6 or not parts[5].startswith("/"):
@@ -164,6 +215,10 @@ def process_runtime(pid: int, *, proc: Path = Path("/proc")) -> dict:
             if path.endswith(" (deleted)"):
                 raise ValueError(f"进程仍引用已被替换的分包：{label}")
             mapped_apks.setdefault(label, set()).add((path, parts[3], int(parts[4]), parts[0]))
+            if label == pack_name and parts[1].startswith("r--"):
+                start, end = (int(addr, 16) for addr in parts[0].split("-"))
+                offset = int(parts[2], 16)
+                asset_ranges.append((offset, offset + end - start))
         if label in mappings:
             if path.endswith(" (deleted)"):
                 raise ValueError(f"进程仍引用已被替换的文件：{label}")
@@ -181,9 +236,14 @@ def process_runtime(pid: int, *, proc: Path = Path("/proc")) -> dict:
         label: _hash(_mapped_file(root, label, entries)[1]) for label, entries in sorted(mappings.items())
     }
     android.update({name: _hash(root / name.lstrip("/")) for name in _BUILD_PROPS})
+    pack = engine.parents[2] / pack_name
+    content_hash = _content_hash(root / "data" / "data" / PACKAGE / "update",
+                                 pack=pack, mapped_ranges=asset_ranges)
+    if _hash(pack) != client["apk_sha256"][pack_name]:
+        raise ValueError("核对运行资源期间安装分包发生变化")
     identity = {
         "version": 1, "package": PACKAGE, "abi": ABI, **client,
-        "content_sha256": _content_hash(root / "data" / "data" / PACKAGE / "update"),
+        "content_sha256": content_hash,
         "android_sha256": android, "kernel": platform.release(), "machine": platform.machine(),
     }
     return {**identity, "sha256": _digest(identity)}
@@ -253,20 +313,26 @@ def main(argv=None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--pid", type=int, help="本机 Waydroid 游戏主进程 PID")
     source.add_argument("--check-install", type=Path, help="仅核对安装目录的分包和引擎兼容性，不生成环境指纹")
+    source.add_argument("--check-arch-apk", type=Path, help="仅比对 x86_64 分包内的引擎摘要，不验证安装或签名")
     source.add_argument("--from-capture", type=Path, help="从实战原始 JSONL 提取前后一致的环境指纹")
     parser.add_argument("--world", help="选择实战存档中的单局 world")
     parser.add_argument("--out", type=Path, help="新建指纹文件，拒绝覆盖已有基准")
     args = parser.parse_args(argv)
     try:
-        if args.check_install is not None:
+        if args.check_install is not None or args.check_arch_apk is not None:
             if args.world is not None or args.out is not None:
-                parser.error("--check-install 不生成运行时指纹，不能与 --world 或 --out 同用")
-            app = args.check_install
-            client = installed_client(app, app / "lib" / ABI / "libg.so")
-            supported = client["engine_sha256"] == SUPPORTED_ENGINE_SHA256
-            print(json.dumps({"scope": "installation_only", **client, "supported_engine": supported,
-                              "expected_engine_sha256": SUPPORTED_ENGINE_SHA256}, indent=2))
-            return 0 if supported else 1
+                parser.error("静态核验不生成运行时指纹，不能与 --world 或 --out 同用")
+            if args.check_arch_apk is not None:
+                apk = args.check_arch_apk
+                scope = "arch_apk_only"
+                client = {"engine_sha256": _package_engine_hash(apk, _stamp(apk.stat()))}
+            else:
+                app = args.check_install
+                scope = "installation_only"
+                client = installed_client(app, app / "lib" / ABI / "libg.so")
+            status = engine_status(client)
+            print(json.dumps({"scope": scope, **client, **status}, indent=2))
+            return 0 if status["supported_engine"] else 1
         if args.from_capture is not None:
             identity = recorded_runtime(args.from_capture, args.world)
         else:

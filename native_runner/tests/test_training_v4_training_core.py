@@ -319,3 +319,63 @@ def test_ppo_mixed_precision_win_head_and_metric_counts(device, use_backend):
     actual = run("cpp")
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual[-1][1].abs().sum().item() > 0
+
+
+@pytest.mark.parametrize("interval", [False, True])
+def test_live_cpp_gate_losses_and_gradients(device, use_backend, interval):
+    from native_runner.training.v4 import train_live_offline_rl as live
+
+    torch.manual_seed(17)
+    logits = torch.randn(5, 2, device=device, requires_grad=True)
+    anchor = torch.randn_like(logits).log_softmax(-1)
+    returns = torch.randn(5, device=device)
+    predictions = torch.randn(3, 5, device=device)
+    data = dict(
+        gates=torch.tensor([1, 0, -1, 1, 0], device=device),
+        gate_weight=returns.new_tensor([1., 1., 0., 2., 3.]),
+        act_weight=returns.new_tensor([1., 0., 0., 2., 0.]),
+        wait_weight=returns.new_tensor([0., 1., 0., 0., 3.]),
+        kl_weight=torch.ones_like(returns),
+        interval_weight=returns.new_tensor([1., 2.] if interval else []),
+        interval_ids=torch.tensor([0, 0, 1], device=device),
+        interval_steps=returns.new_tensor([2., 1., 3.]),
+        interval_rows=torch.tensor([1, 2, 4], device=device),
+    )
+
+    def run(backend):
+        use_backend(backend)
+        adv = live.conservative_weights(returns, predictions, 0.7, 0.3)
+        losses = live.gate_losses(logits.log_softmax(-1), data, anchor, adv, 0.4)
+        gradients = [torch.autograd.grad(losses[k], logits, retain_graph=True)[0].flatten()
+                     for k in ("act_weighted", "wait_weighted", "policy_kl")]
+        a, b, penalty = gradients
+        if backend == "cpp":
+            update = training_core.training_ops.projected_update(a, b, penalty, 0.3, 0.15, 0.01)
+        else:
+            a, b = live.project_gate_gradients(a, b)
+            direction = 0.3 * a + 0.7 * b + 0.15 * penalty
+            update = direction * (0.01 / direction.norm().clamp_min(1.))
+        return adv, losses, gradients, update
+
+    torch.testing.assert_close(run("cpp"), run("python"), atol=0, rtol=0)
+
+
+def test_auxiliary_cpp_losses_and_gradients(device, use_backend):
+    from native_runner.training.v4.forecast import anticipation_loss
+    from native_runner.training.v4.opponent import OpponentTargets, opponent_losses
+
+    torch.manual_seed(71)
+    logits = torch.randn(3, 65, device=device, requires_grad=True)
+    future = torch.tensor([[0, 3, 3], [-1, -1, -1], [0, 0, 4]], device=device)
+    targets = OpponentTargets(
+        logits.new_tensor([2., -1., 7.]), torch.tensor([[3, 4], [-1, -1], [5, 3]], device=device),
+        torch.tensor([[1, 0], [-1, -1], [4, 2]], device=device), future,
+    )
+
+    def run(backend):
+        use_backend(backend)
+        opponent = opponent_losses(logits, targets)
+        aux = anticipation_loss(logits[:, :24], future)
+        return opponent, aux, torch.autograd.grad(opponent.mean() + aux, logits)
+
+    torch.testing.assert_close(run("cpp"), run("python"), rtol=0, atol=0)

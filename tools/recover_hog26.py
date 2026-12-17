@@ -37,6 +37,9 @@ def verify_checkpoint(source, row, command):
     if (payload["checkpoint_id"] != row["checkpoint_id"]
             or any(extra.get(key) != row[key] for key in ("next_epoch", "next_group"))):
         raise ValueError("检查点标识或训练进度与日志不一致")
+    expected_timing = float(command[command.index("--timing-weight") + 1]) if "--timing-weight" in command else 1.0
+    if extra.get("timing_weight", 1.0) != expected_timing:
+        raise ValueError("检查点时机权重与原训练命令不一致")
     indexes = [str(Path(command[i+1]).resolve()) for i, key in enumerate(command) if key == "--index"]
     validation = Path(command[command.index("--validation-tags") + 1])
     if (not indexes or indexes != extra["cache_indexes"]

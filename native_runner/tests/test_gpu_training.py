@@ -51,3 +51,24 @@ def test_ppo_progress_resets_session_and_skips_incomplete_write(tmp_path, capsys
     gpu_training.report(tmp_path)
     text = capsys.readouterr().out
     assert "4 轮" in text and "2/4 局" in text and "失败 1 局" in text
+
+
+def test_replay252k_reports_only_written_lines(tmp_path, capsys):
+    import gzip
+
+    assert gpu_training._output_arg(["python", "-m", "native_runner.training.replay252k.train", "--out", "data"]) == "data"
+    (tmp_path / "pending-arena.json").write_text(json.dumps({
+        "counts": {"general_games": 242197, "games": 242197}, "identity": {"target": 242197}
+    }))
+    (tmp_path / "ppo-1.jsonl.gz").write_bytes(gzip.compress(b"{}\n{}\n") + gzip.compress(b"{}")[:-6])
+    gpu_training.report(tmp_path)
+    text = capsys.readouterr().out
+    assert "全卡组 242,197" in text and "PPO 已写入 2/242,197" in text
+    (tmp_path / "pending-arena.json").write_text(json.dumps({
+        "counts": {"general_games": 242197, "games": 4553, "auxiliary_games": 99804},
+        "identity": {"target": 242197, "arena_games": 500, "hog26_games": 4553}
+    }))
+    gpu_training.report(tmp_path)
+    text = capsys.readouterr().out
+    assert "全卡组 242,197" in text and "PPO 已写入 2/500" in text
+    assert "速猪专精 4,553" in text and "辅助任务补充 99,804" in text

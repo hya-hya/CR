@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from . import training_core
 from .tensors import GATE_ACT, TimeMajorRecords
 
 if TYPE_CHECKING:
@@ -27,6 +28,11 @@ def future_labels(sequence: ILSequenceV4, horizons: Tensor) -> Tensor:
     t, n = trusted.shape
     a = sequence.actions.flat
     candidates = sequence.observations.flat.candidates
+    if training_core.training_ops is not None:
+        return training_core.training_ops.future_labels(
+            trusted, sequence.episode_start, a.gate, a.candidate_uid, candidates.uid, candidates.mask,
+            candidates.effective_card_vocab_id, horizons, GATE_ACT,
+        )
     played = (a.gate == GATE_ACT).view(t, n)
     matches = (candidates.uid == a.candidate_uid[:, :1]) & candidates.mask
     chosen = (candidates.effective_card_vocab_id * matches).sum(1).view(t, n)
@@ -43,6 +49,8 @@ def future_labels(sequence: ILSequenceV4, horizons: Tensor) -> Tensor:
 
 
 def anticipation_loss(logits: Tensor, labels: Tensor) -> Tensor:
+    if training_core.training_ops is not None:
+        return training_core.training_ops.anticipation_loss(logits, labels)
     loss = F.cross_entropy(
         logits.reshape(labels.numel(), -1).float(), labels.flatten(), ignore_index=-1, reduction="none"
     )

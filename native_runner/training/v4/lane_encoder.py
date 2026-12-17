@@ -9,7 +9,7 @@ from torch import Tensor, nn
 from .catalog import CardCatalogV1
 from .components import ActiveEffectEncoder, LearnedSetPool, ResidualSpatialBlock, gather_memory, mlp
 from .config import CHILD_FEATURE_NAMES, GROUP_FEATURE_NAMES, ModelConfigV4
-from .tensors import CardSetV4, EncodedObservationV4, UniversalSemanticBatchV4
+from .tensors import ActionCandidatesV4, CardSetV4, EncodedObservationV4, PreviousActionV4, UniversalSemanticBatchV4
 
 
 def _sum_rows(values: Tensor, indices: Tensor, count: int) -> Tensor:
@@ -54,6 +54,43 @@ def _approach(pos: Tensor, features: Tensor) -> Tensor:
     vy = features[..., _VY] * 10
     lane = (x - 9).abs() - 5.5
     return torch.stack((lane / 3, (y - 6.5) / 5, (y - 25.5) / 5, (y - 16 + vy) / 3, vx, vy), dim=-1).clamp(-1, 1)
+
+
+def _lane_weights(batch: UniversalSemanticBatchV4) -> Tensor:
+    t, g = batch.towers, batch.groups
+    x = torch.cat((t.position[..., 0], g.position[..., 0]), dim=1)
+    owners = torch.cat((t.owner_type, g.owner_type), dim=1)
+    known = (owners < 2) & torch.cat((t.mask, g.mask), dim=1)
+    # 中线附近连续分配，位置穿过中线时表征不会突然翻转。
+    right = (x - 8.5).clamp(0, 1)
+    left = 1 - right
+    own = known & (owners == 0)
+    enemy = known & (owners == 1)
+    return torch.stack((own * left, own * right, enemy * left, enemy * right), dim=1)
+
+
+def _history_features(prev: PreviousActionV4, width: int) -> Tensor:
+    cell = prev.target_cell.clamp_min(0)
+    pos = torch.stack((cell % width, cell // width), dim=-1) + 0.5
+    return torch.cat((
+        _geometry(pos) * (prev.target_cell >= 0).unsqueeze(-1),
+        prev.source_position / 32,
+        torch.stack((prev.variant, prev.delay_offset_bin, prev.action_mask.long()), dim=-1).float(),
+    ), dim=-1)
+
+
+def _scalar_features(batch: UniversalSemanticBatchV4, levels: Tensor) -> Tensor:
+    prices = batch.candidates.elixir[:, None] - levels
+    return torch.cat((batch.match_scalars, prices.clamp(-1, 1), (prices * 5).clamp(-1, 1)), dim=-1)
+
+
+def _candidate_features(a: ActionCandidatesV4) -> Tensor:
+    balance = a.elixir[:, None] - a.cost
+    # ONNX Concat 不隐式提升整数和布尔类型，显式使用余额的浮点精度。
+    extra = torch.stack((
+        a.variant.to(balance.dtype), balance / 10, balance.clamp(-1, 1), (balance >= -1e-6).to(balance.dtype),
+    ), dim=-1)
+    return torch.cat((a.runtime_features, extra), dim=-1)
 
 
 class LaneEncoder(nn.Module):
@@ -181,16 +218,7 @@ class LaneEncoder(nn.Module):
         return tokens, mask, children
 
     def _lanes(self, batch: UniversalSemanticBatchV4, towers: Tensor, groups: Tensor) -> Tensor:
-        t, g = batch.towers, batch.groups
-        x = torch.cat((t.position[..., 0], g.position[..., 0]), dim=1)
-        owners = torch.cat((t.owner_type, g.owner_type), dim=1)
-        known = (owners < 2) & torch.cat((t.mask, g.mask), dim=1)
-        # 中线附近连续分配，位置穿过中线时表征不会突然翻转。
-        right = (x - 8.5).clamp(0, 1)
-        left = 1 - right
-        own = known & (owners == 0)
-        enemy = known & (owners == 1)
-        weights = torch.stack((own * left, own * right, enemy * left, enemy * right), dim=1)
+        weights = _lane_weights(batch)
         values = self.lane_value(torch.cat((towers, groups), dim=1))
         return self.lanes(torch.bmm(weights.to(values.dtype), values).flatten(1))
 
@@ -225,25 +253,19 @@ class LaneEncoder(nn.Module):
         )
         event_summary = (events * e.mask.unsqueeze(-1)).sum(1)
         prev = batch.previous_action
-        cell = prev.target_cell.clamp_min(0)
-        pos = torch.stack((cell % self.cfg.board_width, cell // self.cfg.board_width), dim=-1) + 0.5
         history = torch.cat(
             (
                 F.embedding(prev.visible_card_vocab_id, table),
                 F.embedding(prev.effective_card_vocab_id, table),
                 self.form(prev.effective_form),
                 self.ability(prev.ability_vocab_id),
-                _geometry(pos) * (prev.target_cell >= 0).unsqueeze(-1),
-                prev.source_position / 32,
-                torch.stack((prev.variant, prev.delay_offset_bin, prev.action_mask.long()), dim=-1).float(),
+                _history_features(prev, self.cfg.board_width),
             ),
             dim=-1,
         )
         previous = self.previous((history * prev.action_mask.unsqueeze(-1)).flatten(1))
         a = batch.candidates
-        balance = a.elixir[:, None] - a.cost
-        prices = a.elixir[:, None] - self.price_levels
-        scalar = self.scalar(torch.cat((batch.match_scalars, prices.clamp(-1, 1), (prices * 5).clamp(-1, 1)), dim=-1))
+        scalar = self.scalar(_scalar_features(batch, self.price_levels))
         candidates = self.candidate(
             torch.cat(
                 (
@@ -254,10 +276,7 @@ class LaneEncoder(nn.Module):
                     F.embedding(a.effective_card_vocab_id, table),
                     self.form(a.effective_form),
                     self.ability(a.ability_vocab_id),
-                    a.runtime_features,
-                    # ONNX Concat 不隐式提升整数和布尔类型，显式使用余额的浮点精度。
-                    torch.stack((a.variant.to(balance.dtype), balance / 10, balance.clamp(-1, 1),
-                                 (balance >= -1e-6).to(balance.dtype)), dim=-1),
+                    _candidate_features(a),
                 ),
                 dim=-1,
             )
@@ -319,7 +338,6 @@ class PlacementEncoder(nn.Module):
         self.blocks = nn.Sequential(*(ResidualSpatialBlock(d) for _ in range(cfg.spatial_res_blocks)))
 
     def forward(self, batch: UniversalSemanticBatchV4, encoded: EncodedObservationV4) -> Tensor:
-        h, w = self.cfg.board_height, self.cfg.board_width
         g = batch.groups
         # 只依赖部署和 PPO 都传输的 token_memory；训练时可能已裁掉无引用的尾列。
         start = 1 + batch.global_token_count - g.mask.shape[1]
@@ -329,7 +347,13 @@ class PlacementEncoder(nn.Module):
         t = batch.towers
         tokens = torch.cat((encoded.token_memory[:, 1 : 1 + t.mask.shape[1]], group_tokens), dim=1)
         valid = torch.cat((t.mask, g.mask[:, :count]), dim=1)
-        xy = torch.cat((t.position, g.position[:, :count]), dim=1) - 0.5
+        xy = torch.cat((t.position, g.position[:, :count]), dim=1)
+        return self.place(tokens, valid, xy, encoded.spatial_memory)
+
+    def place(self, tokens: Tensor, valid: Tensor, xy: Tensor, planes: Tensor) -> Tensor:
+        """部署和按出牌行整理的训练批次共用棋盘计算。"""
+        h, w = self.cfg.board_height, self.cfg.board_width
+        xy = xy - 0.5
         corners = xy.floor()
         dx, dy = (xy - corners).unbind(-1)
         x, y = corners.long().unbind(-1)
@@ -341,6 +365,6 @@ class PlacementEncoder(nn.Module):
         values = values[:, :, None] * weights.to(values.dtype).unsqueeze(-1)
         board = _sum_rows(values.flatten(1, 2), cells.flatten(1, 2), h * w)
         board = board.transpose(1, 2).unflatten(-1, (h, w))
-        features = torch.cat((encoded.spatial_memory, board, self.coords.expand(batch.batch_size, -1, -1, -1)), dim=1)
+        features = torch.cat((planes, board, self.coords.expand(tokens.shape[0], -1, -1, -1)), dim=1)
         hidden = self.input(features)
         return self.blocks(hidden + self.position.to(hidden.dtype))

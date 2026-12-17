@@ -31,7 +31,9 @@ public final class ResourceBootstrapActivity extends Activity {
                 Log.i(TAG, "game resources=" + result + " elapsed_ms="
                         + (System.currentTimeMillis() - started));
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     Intent game = new Intent();
+                    game.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                     game.setClassName(getPackageName(), "com.supercell.clashroyale.GameApp");
                     startActivity(game);
                     finish();

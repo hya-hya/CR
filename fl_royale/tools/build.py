@@ -40,7 +40,22 @@ APKTOOL_URL = "https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/
 ORT_AAR_URL = "https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.30.0/onnxruntime-android-1.30.0.aar"
 REQUIRED_PY_MODULES = ("numpy", "orjson", "sc_compression", "zstandard", "torch", "onnx", "onnxruntime", "onnxscript")
 PACKAGE_NAME = "com.firstlight.offline"
+PPO_PACKAGE = "com.firstlight.ppo"
 DEFAULT_APK_NAME = "fl-royale.apk"
+
+
+def ppo_runtime_hashes(base_apk: Path) -> dict[str, str]:
+    """复算引擎展开到本地后的资源指纹。只接受斜杠转义的等价转换。"""
+    with zipfile.ZipFile(base_apk) as archive:
+        source = archive.read("assets/fingerprint.json")
+    normalized = source.replace(b"\\/", b"/")
+    if hashlib.sha256(source).hexdigest() != V16.fingerprint_sha256 or json.loads(source) != json.loads(normalized):
+        raise ValueError("训练包资源指纹与 16.635.1 底包不符")
+    return {
+        "content_sha256": V16.scdb_sha256,
+        "source_fingerprint_sha256": V16.fingerprint_sha256,
+        "runtime_fingerprint_sha256": hashlib.sha256(normalized).hexdigest(),
+    }
 
 
 def run(*args: object, cwd: Path = ROOT) -> None:
@@ -67,7 +82,11 @@ def ensure_tool(url: str, target: Path, expected: str, offline: bool) -> None:
         path.replace(target)
 
 
-def probe_path_for(profile) -> Path:
+def probe_path_for(profile, *, ppo=False) -> Path:
+    if ppo:
+        if profile != V16:
+            raise ValueError("离线 PPO 仅支持 16.635.1")
+        return BUILD / "libcrprobe-v16-ppo.so"
     return BUILD / ("libcrprobe-v16.so" if profile == V16 else "libcrprobe-local-app.so")
 
 
@@ -79,9 +98,11 @@ def compile_probe(config: dict, library: Path, profile=V15) -> None:
         raise FileNotFoundError(f"NDK C++ 编译器不存在: {compiler}")
     library.parent.mkdir(parents=True, exist_ok=True)
     if profile == V16:
+        ppo = config.get("ppo", False)
         run(
             compiler, "-std=c++17", "-O2", "-fPIC", "-Wall", "-Wextra",
-            f'-DFIRSTLIGHT_PACKAGE_NAME="{PACKAGE_NAME}"',
+            f'-DFIRSTLIGHT_PACKAGE_NAME="{PPO_PACKAGE if ppo else PACKAGE_NAME}"',
+            *(["-DFIRSTLIGHT_PPO=1"] if ppo else []),
             "-I", probe,
             "-shared", "-Wl,-z,max-page-size=16384", "-o", library,
             probe / "cr_probe_v16.cpp", probe / "battle_picker_bridge.cpp",
@@ -325,7 +346,8 @@ def build_runtime_check(config: dict, catalog, *, force_models: bool, offline: b
     return target
 
 
-def build_stock_offline_apk(config: dict, work: Path, runtime_apk: Path, probe_library: Path) -> tuple[Path, dict]:
+def build_stock_offline_apk(config: dict, work: Path, runtime_apk: Path, probe_library: Path,
+                            *, archives: Path | None = None) -> tuple[Path, dict]:
     python, java, apktool = sys.executable, config["java"], config["apktool"]
     base_info = verify_base(config["base_apk"])
     profile = PROFILES[base_info["libg_sha256"]]
@@ -351,12 +373,13 @@ def build_stock_offline_apk(config: dict, work: Path, runtime_apk: Path, probe_l
         ("tools/patch_ort_worker.py", ["--smoke-decoded", runtime], "ort"),
         ("resource_bootstrap/patch_decoded.py", [], "resources"),
         ("tools/patch_local_runtime.py", ["--runtime-decoded", runtime], "runtime"),
-        ("tools/patch_app_identity.py", [], "identity"),
+        ("tools/patch_app_identity.py", ["--ppo"] if config.get("ppo") else [], "identity"),
     ):
         run(python, "-B", ROOT / script, "--decoded", decoded, *args, "--receipt", work / f"{name}.json")
-    run(java, "-jar", apktool, "build", decoded, "--output", work / "unsigned.apk")
-    run(config["zipalign"], "-f", "-p", "4", work / "unsigned.apk", work / "aligned.apk")
-    return work / "aligned.apk", {
+    archive_dir = archives or work
+    run(java, "-jar", apktool, "build", decoded, "--output", archive_dir / "unsigned.apk")
+    run(config["zipalign"], "-f", "-p", "4", archive_dir / "unsigned.apk", archive_dir / "aligned.apk")
+    return archive_dir / "aligned.apk", {
         "base": base_info,
         "bootstrap": bootstrap_receipt["mode"],
         "probe_sha256": digest(probe_library),
@@ -469,7 +492,7 @@ def prepare_runtime_artifacts(config: dict, catalog, *, force_models: bool = Fal
     report = prepare(catalog, force=force_models)
     probe_library = None
     if profile in (V15, V16):
-        probe_library = probe_path_for(profile)
+        probe_library = probe_path_for(profile, ppo=config.get("ppo", False))
         compile_probe(config, probe_library, profile)
     runtime_apk = assemble_runtime(config, offline, profile)
     verify_runtime(runtime_apk, report, {"arm64-v8a"}, profile=profile)
@@ -497,6 +520,7 @@ def main() -> None:
     parser.add_argument("--serial", help="指定 SDK adb 设备序列号")
     parser.add_argument("--legacy", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--offline", action="store_true", help="仅使用本机工具、轮子与 Gradle 缓存")
+    parser.add_argument("--ppo", action="store_true", help="构建独立的 16.635.1 双边离线训练包")
     parser.add_argument("--export-models", action="store_true", help="强制重新导出本仓自训 V4 模型")
     parser.add_argument("--keep-build-work", action="store_true", help="保留本次 APK 解包与合成中间目录")
     mode = parser.add_mutually_exclusive_group()
@@ -507,6 +531,8 @@ def main() -> None:
     mode.add_argument("--prepare-runtime", action="store_true",
                       help="预编译自训模型 ONNX、原版 C++ 桥与端上 Android 运行时（无需底包）")
     args = parser.parse_args()
+    if args.ppo and (args.runtime_check or args.models_only or args.check_env):
+        parser.error("--ppo 只适用于构建训练包或预编译训练组件")
 
     if args.start_client:
         args.with_engine = args.launch = True
@@ -527,6 +553,8 @@ def main() -> None:
         return
 
     config = apply_overrides(load(), base_apk=args.base_apk, runtime_update=args.runtime_update)
+    config["ppo"] = args.ppo
+    package = PPO_PACKAGE if args.ppo else PACKAGE_NAME
     os.environ.update(
         JAVA_HOME=str(config["java_home"]),
         ANDROID_HOME=str(config["android_sdk"]),
@@ -543,6 +571,8 @@ def main() -> None:
     profile = V15
     if config["base_apk"].is_file() or config.get("explicit_base") or not (args.probe_only or args.prepare_runtime):
         profile = PROFILES[verify_base(config["base_apk"])["libg_sha256"]]
+    if args.ppo and profile != V16:
+        parser.error("--ppo 必须提供已核验的 16.635.1 底包")
     if args.runtime_check:
         if profile != V16:
             raise ValueError("此自检包用于 16.635.1 底包")
@@ -556,7 +586,7 @@ def main() -> None:
         return
     if args.probe_only:
         require_battle_bridge(profile)
-        compile_probe(config, probe_path_for(profile), profile)
+        compile_probe(config, probe_path_for(profile, ppo=args.ppo), profile)
         return
 
     if args.prepare_runtime:
@@ -582,7 +612,8 @@ def main() -> None:
     runtime_inputs(config, profile)
     ensure_tool(APKTOOL_URL, config["apktool"], APKTOOL_SHA, args.offline)
 
-    output = args.output.resolve() if args.output else ROOT / "dist" / DEFAULT_APK_NAME
+    default_name = "fl-ppo.apk" if args.ppo else DEFAULT_APK_NAME
+    output = args.output.resolve() if args.output else ROOT / "dist" / default_name
     receipt = output.with_suffix(".build.json")
     if output.suffix.lower() != ".apk":
         raise ValueError("输出文件应为 .apk")
@@ -590,34 +621,37 @@ def main() -> None:
         if (args.output and not args.rebuild) or not output.is_file() or not receipt.is_file():
             raise FileExistsError(f"已有输出，请另选 --output 路径 {output}")
         prior = json.loads(receipt.read_text(encoding="utf-8"))
-        if prior.get("package") != PACKAGE_NAME or prior.get("apk_sha256") != digest(output):
+        if prior.get("package") != package or prior.get("apk_sha256") != digest(output):
             raise ValueError("旧输出已被改动，请另选 --output")
 
     prepared = prepare_runtime_artifacts(config, catalog, force_models=args.export_models, offline=args.offline,
                                          profile=profile)
     report = prepared["report"]
     output.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(dir=BUILD, prefix="apk-"))
+    # 补丁工具只接受 build 内的解包目录，较大的中间 APK 随输出目录存放。
+    work = Path(tempfile.mkdtemp(prefix="fl-royale-apk-", dir=BUILD))
     try:
-        source, stock_meta = build_stock_offline_apk(
-            config, work, prepared["runtime_apk"], prepared["probe_library"]
-        )
         with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+            source, stock_meta = build_stock_offline_apk(
+                config, work, prepared["runtime_apk"], prepared["probe_library"],
+                archives=Path(temp),
+            )
             target = Path(temp) / "signed.apk"
             sign(config, source, target)
-            inspect_apk(config, target, PACKAGE_NAME, report, prepared["probe_sha256"], profile)
+            inspect_apk(config, target, package, report, prepared["probe_sha256"], profile)
             version = profile.content_version
             ort_service_path = output.parent / "fl-ort-x86_64.apk"
-            build_ort_service_apk(config, report, ort_service_path, offline=args.offline)
+            if not args.ppo:
+                build_ort_service_apk(config, report, ort_service_path, offline=args.offline)
             summary = {
-                "release": "2.0-stock",
+                "release": "2.0-ppo" if args.ppo else "2.0-stock",
                 "apk": output.name,
-                "package": PACKAGE_NAME,
+                "package": package,
                 "launcher": "com.firstlight.offline.ResourceBootstrapActivity",
                 "apk_sha256": digest(target),
                 "apk_bytes": target.stat().st_size,
-                "ort_service_apk": ort_service_path.name,
-                "ort_service_sha256": digest(ort_service_path),
+                "ort_service_apk": None if args.ppo else ort_service_path.name,
+                "ort_service_sha256": None if args.ppo else digest(ort_service_path),
                 "engine_libg_sha256": profile.libg_sha256,
                 "engine_build_id": profile.build_id,
                 "base_apk_sha256": stock_meta["base"]["apk_sha256"],
@@ -626,6 +660,7 @@ def main() -> None:
                 "probe_sha256": prepared["probe_sha256"],
                 "base_mode": stock_meta["bootstrap"],
                 "content_version": version,
+                **(ppo_runtime_hashes(config["base_apk"]) if args.ppo else {}),
                 "default": report["default"],
                 "models": report["models"],
             }
