@@ -7,9 +7,8 @@ import pytest
 import torch
 
 from native_runner.training.replay252k import round_games as games, volume
-from native_runner.tests.test_replay252k_duel import Arena, CARDS, DECKS, RUNTIME, entrant
+from native_runner.tests.test_replay252k_duel import DECKS, RUNTIME
 from native_runner.training.replay252k import reinforcement as rl
-from native_runner.training.replay252k.model import Policy
 
 
 def test_full_schedule():
@@ -44,18 +43,25 @@ def test_valid_labels_and_missing_coordinates():
 
 
 def test_streamed_round(tmp_path):
-    torch.manual_seed(71)
-    rng = np.random.default_rng(71)
-    model, heads = Policy(), rl.Heads()
-    heads.gate.bias.data.fill_(30.)
-    opt = torch.optim.AdamW([*model.parameters(), *heads.parameters()], lr=1e-6)
-    players = {role: entrant(role) for role in ("general", "hog")}
-    arena = Arena()
-    n = 9
-    ppo = games.ppo(tmp_path, 1, n, arena, RUNTIME, model, heads, opt, CARDS, rng, torch.tensor([42., 9., 2.]))
-    cross = games.cross(tmp_path, 1, n, arena, RUNTIME, players, DECKS, rng, CARDS, model,
-                        torch.optim.AdamW(model.parameters(), lr=1e-6))
-    assert len(arena.matches) == 18 and ppo["updates"] == 3
+    from native_runner.training.replay252k import duel
+
+    n = 10
+    common = dict(reason="native_final_result", ticks=4500, result=[1, -1], executed=2)
+    with volume.Journal(tmp_path / "ppo-1.jsonl.gz") as log:
+        for seed in range(n):
+            log.append(dict(common, seed=seed + 1))
+    batches = [dict(matches=m, steps=1, decisions=2*m, plays=2*m, scored=2*m, clipped=0,
+                    loss=1., kl=.03, early_stop=True, max_play_drift=0., max_wait_drift=0.,
+                    max_gradient_norm=1., advantage_std=1.) for m in (4, 4, 2)]
+    ppo = dict(matches=n, journal=log.report(), recipe=rl.RECIPE, runtime=RUNTIME, batches=batches,
+               updates=3, steps=3, decisions=20, offline_plays=n, early_stops=3, awr=1., value_mse=1., kl=.03, loss=1.)
+    with volume.Journal(tmp_path / "duel-1.jsonl.gz") as log:
+        for i in range(n):
+            log.append(dict(common, deck=DECKS[(i//2)%2], seed=i//2+1, hog_owner=i%2, plays=[1, 1]))
+    players = {role: dict(role=role, sha256=str(i)*64, joint=.2, loss=1., gate="trained")
+               for i, role in enumerate(("general", "hog"))}
+    cross = dict(matches=n, journal=log.report(), recipe=duel.RECIPE, runtime=RUNTIME,
+                 players=players, hog_wins=5, general_wins=5, draws=0, transfer=dict(plays=20, steps=3, loss=1.))
     row = dict(epoch=1, train_recipe=dict(round_games=n, hog26_only=False, fresh_holdout=None),
                hog26=dict(games=n), train_history_mix=dict(games=2*n, general_games=n),
                train_mask=dict(games=n), task_games=dict.fromkeys(volume.TASKS, n),
@@ -63,6 +69,10 @@ def test_streamed_round(tmp_path):
     games.validate(tmp_path, row, DECKS, n)
     with pytest.raises(ValueError):
         games.validate(tmp_path, dict(row, train_mask=dict(games=n-1)), DECKS, n)
+    cross["players"]["hog"]["gate"] = "legacy_fixed"
+    with pytest.raises(ValueError, match="出牌门"):
+        games.validate(tmp_path, row, DECKS, n)
+    cross["players"]["hog"]["gate"] = "trained"
     cross["journal"]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="摘要"):
         games.validate(tmp_path, row, DECKS, n)
@@ -71,14 +81,14 @@ def test_streamed_round(tmp_path):
 def test_fixed_arena_quota_and_full_replay_audit(tmp_path):
     from native_runner.training.replay252k import duel
 
-    assert volume.ARENA_GAMES == 500
+    assert volume.LEGACY_ARENA_GAMES == 500
     rng = np.random.default_rng(71)
     common = dict(reason="native_final_result", ticks=4500, result=[1, -1], executed=2)
     with volume.Journal(tmp_path / "ppo-1.jsonl.gz") as ppo:
         for seed in range(1, 501):
             ppo.append(dict(common, seed=seed))
     with volume.Journal(tmp_path / "duel-1.jsonl.gz") as cross:
-        fixtures = list(games.fixtures(DECKS, volume.ARENA_GAMES, rng, 1))
+        fixtures = list(games.fixtures(DECKS, volume.LEGACY_ARENA_GAMES, rng, 1))
         assert len(fixtures) == 250
         for deck, seed, owners in fixtures:
             assert owners == (0, 1)

@@ -82,7 +82,7 @@ def device(request):
 
 
 @pytest.mark.parametrize("memory", [False, True])
-@pytest.mark.parametrize("mode", ["ppo", "wait", "duel"])
+@pytest.mark.parametrize("mode", ["ppo", "wait"])
 def test_cpp_loss_and_all_gradients(memory, mode, device):
     torch.manual_seed(199)
     model = Policy(placement_memory=memory, rotation_context=memory).to(device)
@@ -92,31 +92,20 @@ def test_cpp_loss_and_all_gradients(memory, mode, device):
             if torch.count_nonzero(p) == 0:
                 p.normal_(std=.02)
     history = ((0,) * 7, (2, 2, 576, 3, 8, 1, 60), (4, 1, 0, 4, 7, 2, 80), (2, 2, 0, 5, 7, 3, 100))
-    chosen = {"wait": [0]*4, "ppo": [2, 0, 3, 2], "duel": [2, 2, 3, 2]}[mode]
+    chosen = {"wait": [0]*4, "ppo": [2, 0, 3, 2]}[mode]
     rows = [rl.Decision(history[:i+1], (2, 3, 5), 2.5+i, card=c, cell=i,
                         legal=(True,)*575 + (False,) if c else ()) for i, c in enumerate(chosen)]
-    if mode == "duel":
-        a, b = _reference(model, None, rows, device)
-        rewards = a.new_tensor([1., -1., -1., 0.])
-        expected = -(rewards.exp() * (a + b)).sum() / rewards.exp().sum()
-        batch = rl.RolloutBatch(model, rows)
-        ids, index = next(batch.minibatches(len(rows)))
-        logits, _, u, previous = batch.policy(model, ids, index)
-        loss = rl.ops().transfer_loss(logits, u, previous, batch.cards[index],
-                                      batch.cells[index], batch.legal[index],
-                                      rewards, rl.placement_weights(model))
-    else:
-        a, b = _reference(model, heads, rows, device)
-        logp, value = rl.score(model, heads, rows)
-        torch.testing.assert_close((logp, value), (a, b), atol=0, rtol=0)
-        old = a.detach() + a.new_tensor([.6, .1, -.1, -.7])
-        adv = a.new_tensor([-1., 1., -1., 1.])
-        returns = a.new_tensor([.2, .5, -.2, 1.])
-        ratio = (a - old).exp()
-        expected = -torch.minimum(ratio * adv, ratio.clamp(.8, 1.2) * adv).mean() + .5 * F.mse_loss(b, returns)
-        loss, kl = rl.ops().ppo_loss(logp, value, old, adv, returns, .2)
-        torch.testing.assert_close(kl, (ratio - 1 - (a-old)).mean().detach(), atol=0, rtol=0)
-        assert not kl.requires_grad
+    a, b = _reference(model, heads, rows, device)
+    logp, value = rl.score(model, heads, rows)
+    torch.testing.assert_close((logp, value), (a, b), atol=0, rtol=0)
+    old = a.detach() + a.new_tensor([.6, .1, -.1, -.7])
+    adv = a.new_tensor([-1., 1., -1., 1.])
+    returns = a.new_tensor([.2, .5, -.2, 1.])
+    ratio = (a - old).exp()
+    expected = -torch.minimum(ratio * adv, ratio.clamp(.8, 1.2) * adv).mean() + .5 * F.mse_loss(b, returns)
+    loss, kl = rl.ops().ppo_loss(logp, value, old, adv, returns, .2)
+    torch.testing.assert_close(kl, (ratio - 1 - (a-old)).mean().detach(), atol=0, rtol=0)
+    assert not kl.requires_grad
     torch.testing.assert_close(loss, expected, atol=0, rtol=0)
     params = (*model.parameters(), *heads.parameters())
     actual_grad = torch.autograd.grad(loss, params, allow_unused=True)

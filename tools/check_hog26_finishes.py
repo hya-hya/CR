@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import orjson
+import torch
 import zstandard
 
 from native_runner.training.replay252k import (arena_runtime, batch_actor, batch_games, duel,
@@ -67,15 +68,16 @@ def candidates(evaluation, report, audit, spell):
 class RecordedActions:
     def __init__(self, width, group):
         self.width = width
-        self.inputs = np.zeros((2*width, batch_actor.INPUT_WORDS), np.int32)
+        self.skills = False
+        self.device = torch.empty((2 * width, batch_actor.INPUT_WORDS), dtype=torch.int32, device="cuda")
         self.policies = [SimpleNamespace(tactics=True)]
-        self.outputs = np.zeros((1440, 2*width, 6), np.float32)
+        self.outputs = np.zeros((7200 - 130, 2*width, 6), np.float32)
         # 相邻两局用完全相同的引擎输入，只从第二局移除本次火球。
         for i, (game, rows, tick, _, _) in enumerate(group):
             for row in rows:
                 ours = row[0] % 2 == game["hog_owner"]
                 lane = width * int(ours) + 2*i
-                j = (row[9] - 130)//5
+                j = row[9] - 130
                 self.outputs[j, lane, :2] = row[7:9]
                 if not (ours and row[9] == tick):
                     self.outputs[j, lane+1, :2] = row[7:9]
@@ -83,7 +85,10 @@ class RecordedActions:
     def start(self):
         self.step = 0
 
-    def sample(self):
+    def sample(self, field):
+        if field.inputs is not self.device:
+            raise ValueError("回放与逐拍局面缓冲区不一致")
+        torch.cuda.current_stream(self.device.device).synchronize()
         self.step += 1
         return self.outputs[self.step-1]
 
@@ -102,7 +107,7 @@ def check(data, evaluation, out):
     work = out.with_name(out.name + ".arena")
     results = []
     with ExitStack() as stack:
-        env, runtime = rl.environment(work, stack=stack, offline=True)
+        env, runtime = rl.environment(work, stack=stack)
         round_games.preflight(env)
         if runtime != report["runtime"]:
             raise ValueError("训练场版本变化")
@@ -110,10 +115,12 @@ def check(data, evaluation, out):
         arena = round_games.parallel_arena(out, env, runtime, cards)
         for offset in range(0, len(trials), arena.width//2):
             group = trials[offset:offset + arena.width//2]
-            actor = RecordedActions(arena.width, group)
+            # 反事实诊断的尾批复制对照对，补位独立建局，只统计原始样本。
+            padded = group + [group[-1]] * (arena.width // 2 - len(group))
+            actor = RecordedActions(arena.width, padded)
             matches = batch_games.cross_matches([(duel.HOG, g["seed"]-1, (g["hog_owner"],)*2)
-                                                  for g, *_ in group])
-            games, _, _ = arena.play(actor, matches, None, full_rows=True)
+                                                  for g, *_ in padded])
+            games, _, _ = arena.play(actor, matches)
             for game, (match, _) in zip(games, matches, strict=True):
                 audit_game(out, game, env.training_identity["backend"], match)
             for i, (game, _, tick, end, target) in enumerate(group):

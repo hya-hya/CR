@@ -37,7 +37,8 @@ def holdout(model, head, table):
 def choices(model, heads, evaluation, digest):
     audit = json.loads((evaluation/"audit.json").read_text())
     report = json.loads((evaluation/"result.json").read_text())
-    if (report["players"]["hog"]["sha256"] != digest or audit["matches"] != volume.ARENA_GAMES
+    target = volume.evaluation_target(report)
+    if (report["players"]["hog"]["sha256"] != digest or audit["matches"] != target
             or report["frozen"] != audit["frozen"] or audit["rejected"]):
         raise ValueError("验收权重或对局不符")
     games = list(volume.read(evaluation, report["journal"], "duel-1.jsonl.gz"))
@@ -70,7 +71,7 @@ def choices(model, heads, evaluation, digest):
         scores = heads.tactics(board, x[:, 2:3]/100000., h, logits.masked_fill(blocked, -torch.inf))[0]
         for row, best in zip(rows, scores.argmax(1).tolist(), strict=True):
             counts[tuple(sorted(row[3:7]))][best] += 1
-    if cursor != volume.ARENA_GAMES:
+    if cursor != target:
         raise ValueError("验收对局缺失")
     total = sum(sum(v.values()) for v in counts.values())
     return dict(plays=total, sets=len(counts), varied_sets=sum(len(v)>1 for v in counts.values()),

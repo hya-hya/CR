@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from native_runner.training.replay252k import export, ladder, neural, reinforcement, train, volume
-from tools.train_hog26_neural import evaluate_scout, labels
+from tools.hog26_scout_metrics import evaluate_scout, labels
 
 
 def check_history(history, info):
@@ -32,11 +32,14 @@ def measure(run, evaluation, *, apk=None):
 
     audit = json.loads((evaluation / "audit.json").read_text())
     report = json.loads((evaluation / "result.json").read_text())
-    if (audit["matchup"] != ladder.MIRROR or audit["matches"] != volume.ARENA_GAMES
+    target = volume.evaluation_target(report)
+    if (audit["matchup"] != ladder.evaluation_recipe(target, mirror=True) or audit["matches"] != target
             or report["players"]["hog"]["sha256"] != train.digest(run / "best.pt")
-            or audit["opponent_sha256"] != neural.BASELINE or audit["rejected"]):
+            or audit["opponent_sha256"] != report["players"]["general"]["sha256"] or audit["rejected"]):
         raise ValueError("缺少同权重的完整镜像评估")
     state = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
+    if audit["opponent_sha256"] != state["general_sha256"]:
+        raise ValueError("评估对手与冻结训练对手不符")
     buffer = io.BytesIO()
     model = export.write_mobile_weights(state, buffer, tactics=True).cuda().eval()
     buffer.seek(0)
@@ -79,7 +82,7 @@ def measure(run, evaluation, *, apk=None):
             raise ValueError("标签出牌数与原生记录不符")
         offset += len(block)
         keep = np.isin(lanes, [2*i + g["hog_owner"] for i, g in enumerate(block)])
-        target = labels(info)[keep]
+        targets = labels(info)[keep]
         rows = info[keep]
         tokens = torch.as_tensor(history, device="cuda").long()
         h = model.encode(tokens)
@@ -90,7 +93,7 @@ def measure(run, evaluation, *, apk=None):
             events = neural.public_events(tokens, ids[:, 0], ids[:, 1])
             board = torch.cat((board, events.int()), 1)
         mana = torch.as_tensor(rows[:, 2:3], device="cuda") / 100000.
-        blocks.append((hidden, board, mana, torch.as_tensor(target, device="cuda")))
+        blocks.append((hidden, board, mana, torch.as_tensor(targets, device="cuda")))
         plays = np.flatnonzero(rows[:, 7])
         sample = plays[np.linspace(0, len(plays)-1, min(64, len(plays)), dtype=int)]
         idx = torch.as_tensor(sample, device="cuda")
@@ -141,7 +144,7 @@ def measure(run, evaluation, *, apk=None):
                 np.testing.assert_allclose(a, b, atol=1.e-4, rtol=0.)
                 changed[index] += int(a.argmax() != b.argmax())
                 probabilities.append(abs(a - b).max())
-    if offset != volume.ARENA_GAMES:
+    if offset != target:
         raise ValueError("验收记录不全")
     merged = tuple(torch.cat(parts) for parts in zip(*blocks, strict=True))
     return dict(games=offset, samples=len(merged[0]), mobile_rows=len(errors), max_error=float(max(errors)),

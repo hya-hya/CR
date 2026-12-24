@@ -328,11 +328,21 @@ class StockOfflinePipelineTest(unittest.TestCase):
             self.assertFalse(any(n.endswith(("index.html", "app.js", "style.css")) for n in names))
 
     def test_mobile_fair_and_onnx_end_to_end_in_isolated_process(self):
-        """在独立子进程中仅加载 build/mobile-semantics (firstlight_numpy 替代 torch)，端到端驱动自训 ONNX 模型推理与解码。"""
+        """在独立子进程中仅加载 build/mobile-semantics (firstlight_numpy 替代 torch)，端到端验证 FirstLight ONNX 推理与解码。"""
         catalog = json.loads((ASSETS / "ai_catalog.json").read_text(encoding="utf-8"))
         model_id = catalog["default"]
         model_dir = ASSETS / "models" / model_id
-        fixture_match = None
+        if model_id == "hog26_tactics":
+            self.assertEqual({p.name for p in model_dir.iterdir()}, {"replay.npz"})
+            from fl_royale.models import digest
+            row = next(m for m in catalog["models"] if m["id"] == model_id)
+            self.assertEqual(row["replay_asset_sha256"], digest(model_dir / "replay.npz"))
+            self.assertEqual(row["sha256"], row["replay_sha256"])
+            if len(catalog["models"]) == 1:
+                return
+            model_id = "firstlight_hog26_legacy"
+            model_dir = ASSETS / "models" / model_id
+            self.assertIn(model_id, {m["id"] for m in catalog["models"]})
         script = f"""
 import json, sys
 from pathlib import Path
@@ -450,6 +460,12 @@ print(json.dumps(decoded_steps))
             self.assertIn('package="com.firstlight.offline"', final_manifest)
             self.assertNotIn("android.permission.INTERNET", final_manifest)
             self.assertNotIn("nullsroyale.rel.free", final_manifest)
+            models = json.loads((ASSETS / "ai_catalog.json").read_text())["models"]
+            needs_ort = any(row["id"] != "hog26_tactics" for row in models)
+            game = (decoded / "smali/com/supercell/clashroyale/GameApp.smali").read_text()
+            self.assertIn("LocalBattleRuntime;->start", game)
+            self.assertEqual("GameOrtBootstrap;->start" in game, needs_ort)
+            self.assertEqual("com.firstlight.ortservice.INFER" in final_manifest, needs_ort)
             self.assertTrue((decoded / "lib/arm64-v8a/libonnxruntime.so").is_file())
             self.assertTrue((decoded / "lib/arm64-v8a/libpython3.12.so").is_file())
             self.assertFalse((decoded / "lib/x86_64").exists())

@@ -18,16 +18,16 @@ def write_mobile_weights(state, file, *, tactics=False):
     """训练复核和构建共用同一份词表、结构检查和权重序列化。"""
     if tactics != ("hog26_tactics" in state):
         raise ValueError("端上策略与局势头不匹配，不能丢弃局势头导出")
-    extra = {}
+    from .neural import require_learned
+
+    require_learned(state)
+    from .reinforcement import restore
+
+    if "rl_heads" not in state:
+        raise ValueError("不能导出缺少已训练出牌门的权重")
+    heads = restore(state)
+    extra = {"gate." + k: v.numpy() for k, v in heads.gate.state_dict().items()}
     if tactics:
-        from .neural import RECIPE
-        from .reinforcement import restore
-
-        if (state["hog26_tactics"].get("recipe") != RECIPE
-                or any(k in state for k in ("hog26_prior", "hog26_prior_applied"))):
-            raise ValueError("端上速猪只允许纯神经权重，不能导出旧人工校准策略")
-
-        heads = restore(state)
         if not hasattr(heads, "tactics"):
             raise ValueError("缺少速猪局势权重")
         extra = {k: v.numpy() for k, v in heads.state_dict().items()}
@@ -53,7 +53,7 @@ def export(run, data):
         z = cache["z"][start : start + lengths[i]]
     with TemporaryDirectory(dir=run) as tmp:
         file = Path(tmp) / "replay.npz"
-        model = write_mobile_weights(state, file)
+        model = write_mobile_weights(state, file, tactics="hog26_tactics" in state)
         for mobile, missing in [(False, 0), *((True, rate) for rate in MOBILE_SCENARIOS.values())]:
             with np.load(file) as archive:
                 policy = ReplayPolicy(archive)

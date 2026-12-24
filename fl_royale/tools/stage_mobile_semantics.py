@@ -93,7 +93,7 @@ def stage(target: Path, profile=V15) -> list[dict]:
         shutil.copyfile(source, target / source.name)
     package = target / "fl_royale"
     package.mkdir()
-    for name in ("__init__.py", "duel_policy.py"):
+    for name in ("__init__.py", "duel_policy.py", "hog26_deck.py"):
         shutil.copyfile(ROOT / name, package / name)
     (package / "runtime_profile.py").write_text(
         f'APK_VERSION = "{profile.apk_version}"\nRULESET_ID = "{profile.ruleset_id}"\n', encoding="utf-8"

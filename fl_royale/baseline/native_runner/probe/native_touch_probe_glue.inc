@@ -71,19 +71,3 @@ bool install_probe_native_touch(std::uintptr_t libg_base) {
   bindings.submit_hand_action = &probe_submit_native_touch_hand_action;
   return install_native_touch_interceptor(libg_base, bindings);
 }
-
-bool format_probe_native_touch_status(char *response, std::size_t response_size) {
-  if (response == nullptr || response_size == 0) {
-    return false;
-  }
-  const NativeTouchSelectionSnapshot selection = native_touch_selection_snapshot();
-  const int written = std::snprintf(
-      response, response_size,
-      "{\"ok\":true,\"mode\":\"native-render-touch\","
-      "\"selectedOwner\":%d,\"selectedHandIndex\":%d,"
-      "\"selectionRevision\":%llu,\"generation\":%llu,"
-      "\"gestureCaptured\":%s}",
-      selection.owner, selection.hand_index, static_cast<unsigned long long>(selection.revision),
-      static_cast<unsigned long long>(selection.generation), selection.gesture_captured ? "true" : "false");
-  return written > 0 && static_cast<std::size_t>(written) < response_size;
-}

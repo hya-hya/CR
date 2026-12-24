@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
-from dataclasses import asdict, fields
+from dataclasses import asdict
 import json
 from pathlib import Path
 
-import torch
-
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
-from ...native_types import DEFAULT_HOST, DEFAULT_PORT, NATIVE_RENDER_SPEEDS, RunnerError
+from ...native_types import NATIVE_RENDER_SPEEDS, RunnerError
 from ...match_factory import MatchConfig
 from ...rich_telemetry_adapter import RuntimeEffectCatalog
 from .expert import FIRST_POLICY_DECISION_TICK, POLICY_DECISION_TICKS
@@ -24,12 +21,10 @@ def run_ai_duel(
     checkpoints: tuple[str | Path, str | Path],
     match: MatchConfig,
     *,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    native,
     device: str = "cpu",
     speed: float = 1.0,
     artifact_dir: Path,
-    native=None,
 ) -> dict:
     if speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("unsupported native render speed")
@@ -147,36 +142,3 @@ def run_ai_duel(
             pass
         finally:
             native.close_transport()
-
-
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint-0", required=True)
-    parser.add_argument("--checkpoint-1", required=True)
-    parser.add_argument("--match-config", type=Path, required=True)
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--speed", type=float, default=1.0)
-    parser.add_argument("--artifact-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    config = json.loads(args.match_config.read_text(encoding="utf-8"))
-    for key in ("deck0", "deck1", "deck0_form_availability", "deck1_form_availability"):
-        config[key] = tuple(config[key])
-    result = run_ai_duel(
-        (args.checkpoint_0, args.checkpoint_1),
-        MatchConfig(
-            **{field.name: config[field.name] for field in fields(MatchConfig) if field.init and field.name in config}
-        ),
-        host=args.host,
-        port=args.port,
-        device=args.device,
-        speed=args.speed,
-        artifact_dir=args.artifact_dir,
-    )
-    print(json.dumps(result), flush=True)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

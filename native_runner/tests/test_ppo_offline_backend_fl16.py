@@ -6,7 +6,7 @@ from copy import deepcopy
 import gzip
 import hashlib
 import json
-import socket
+from contextlib import contextmanager
 
 import pytest
 
@@ -14,7 +14,7 @@ from fl_royale.tools.engine_profiles import V16
 from native_runner.match_factory import MatchConfig
 from native_runner.native_types import HandAction, RunnerError
 from native_runner.training.v4 import offline_backend_fl16 as fl
-from native_runner.training.v4.offline_backend import open_offline_backend
+from native_runner.training.v4.offline_backend import _PinnedOfflineBackend
 
 
 def _identity():
@@ -41,9 +41,6 @@ class _Transport:
         assert mode == "rb"
         return self
 
-    def setsockopt(self, *args):
-        pass
-
     def sendall(self, data):
         self.sent.append(data.decode("utf-8").removesuffix("\n"))
 
@@ -58,14 +55,25 @@ class _Transport:
 
 
 @pytest.fixture
-def transport(monkeypatch):
+def transport():
     bridge = _Transport()
-    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: bridge)
-    monkeypatch.setenv("FL16_PPO_PROBE_SHA256", "a" * 64)
-    for key in ("FL16_PPO_RECORDS", "FL16_PPO_HOST", "FL16_PPO_TIMEOUT", "FL16_PPO_PORT"):
-        monkeypatch.delenv(key, raising=False)
-    bridge.replies += [{"ok": True, "ready": True}, _identity()]
+    bridge.replies.append(_identity())
     return bridge
+
+
+@contextmanager
+def _session(transport, *, pinned=False, records=None):
+    # 用本地应答直接检查协议，不对外提供连接工厂。
+    backend = fl._Fl16OfflineBackend(expected_probe="a" * 64, records=records)
+    backend._conn = transport
+    backend._reader = transport.makefile("rb")
+    try:
+        yield _PinnedOfflineBackend(backend) if pinned else backend
+    except BaseException:
+        backend._disconnect()
+        raise
+    else:
+        backend.close()
 
 
 def _frame(tick, generation=1, *, end=False):
@@ -94,16 +102,16 @@ def _receipt():
             "owner": 0, "generation": 1, "formCode": 0, **card}
 
 
-def test_factory_requires_live_identity_and_pins_measured_values(transport):
+def test_archive_requires_identity_and_pins_measured_values(transport):
     with pytest.raises(RunnerError, match="活动连接"):
-        fl.fl16_backend().describe()
-    with open_offline_backend(fl.FACTORY) as backend:
+        fl._Fl16OfflineBackend().describe()
+    with _session(transport, pinned=True) as backend:
         identity = backend.identity
         for key in ("protocol", "engine_version", "abi", "content_sha256", "engine_sha256", "fingerprint_sha256",
                     "probe_sha256", "offline_only", "synchronous_steps", "owners"):
             assert identity[key] == _identity()[key]
         assert len(identity["backend_sha256"]) == len(identity["client_sha256"]) == len(identity["sha256"]) == 64
-    assert transport.closed and transport.sent == ["ready", "describe"]
+    assert transport.closed and transport.sent == ["describe"]
 
 
 @pytest.mark.parametrize(("key", "value"), [
@@ -113,22 +121,20 @@ def test_factory_requires_live_identity_and_pins_measured_values(transport):
 ])
 def test_device_or_digest_mismatch_fails_before_configure(transport, key, value):
     transport.replies[-1][key] = value
-    with pytest.raises(RunnerError), open_offline_backend(fl.FACTORY):
+    with pytest.raises(RunnerError), _session(transport, pinned=True):
         pytest.fail("设备身份不匹配")
-    assert transport.closed and transport.sent == ["ready", "describe"]
+    assert transport.closed and transport.sent == ["describe"]
 
 
-@pytest.mark.parametrize(("host", "port", "timeout"), [
-    ("192.0.2.12", 1, 1), ("example.com", 2, 1), ("127.0.0.1", 65536, 1), ("::1", 1, float("nan")),
-])
-def test_accept_only_bounded_loopback(host, port, timeout):
-    with pytest.raises(RunnerError):
-        fl._Fl16OfflineBackend(host, port, timeout)
+def test_no_device_port_or_legacy_factory():
+    assert not hasattr(fl, "fl16_backend")
+    with pytest.raises(TypeError):
+        fl._Fl16OfflineBackend("localhost", 1, 1)
 
 
 def test_fl16_fixture_keeps_empty_streams_owner_decks_and_rarity_indices():
     match = _match()
-    payload = json.loads(fl.fl16_backend()._fixture(match))
+    payload = json.loads(fl._Fl16OfflineBackend._fixture(match))
     assert payload["cmd"] == payload["evt"] == []
     assert payload["rndSeed"] == 7
     for owner in (0, 1):
@@ -171,14 +177,13 @@ def test_invalid_inputs_fail_before_sending(invalid):
         fl._match_payload(fixture)
 
 
-def test_original_configuration_action_and_terminal_are_bound(transport, monkeypatch, tmp_path):
-    monkeypatch.setenv("FL16_PPO_RECORDS", str(tmp_path))
+def test_original_configuration_action_and_terminal_are_bound(transport, tmp_path):
     terminal = _frame(132, end=True)
     status = {"ok": True, "generation": 1, "tick": 132, "finalized": True,
               "worldResultRaw": 0, "matchSha256": terminal["matchSha256"]}
     transport.replies += [_identity(), _frame(0), _frame(130), _receipt(), terminal, _identity(), status, terminal,
                           _identity(), {"ok": True, "generation": 1}]
-    with open_offline_backend(fl.FACTORY) as backend:
+    with _session(transport, pinned=True, records=tmp_path) as backend:
         before = backend.create_match(_match())
         assert before["tick"] == 0
         before["players"].clear()
@@ -195,8 +200,8 @@ def test_original_configuration_action_and_terminal_are_bound(transport, monkeyp
             backend.step(1)
         backend.verify_training_result()
         assert backend.training_evidence["terminal_tick"] == 132
-    assert transport.sent[3] == "configure " + fl._encode(fl._match_payload(_match()))
-    assert transport.sent[5] == "action 1 130 0 131 0 26000000 4500 9000 0 0 0"
+    assert transport.sent[2] == "configure " + fl._encode(fl._match_payload(_match()))
+    assert transport.sent[4] == "action 1 130 0 131 0 26000000 4500 9000 0 0 0"
     assert transport.sent[-4:] == ["status 1 132", "observe 1 132", "describe", "close 1"]
     path, = tmp_path.glob("*.jsonl.gz")
     assert backend.training_evidence["trace_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -218,7 +223,7 @@ def test_stale_contradictory_or_partial_frame_cannot_be_reused(transport, scope,
     scopes = {"frame": invalid, "raw": invalid["ordinary"], "player": invalid["ordinary"]["players"][0]}
     scopes[scope][key] = value
     transport.replies += [_frame(0), invalid, {"ok": True, "generation": 1}]
-    with fl.fl16_backend() as backend:
+    with _session(transport) as backend:
         backend.create_match(_match())
         with pytest.raises(RunnerError):
             backend.step(130)
@@ -229,7 +234,7 @@ def test_stale_contradictory_or_partial_frame_cannot_be_reused(transport, scope,
 
 def test_generation_cannot_repeat_across_matches(transport):
     transport.replies += [_frame(0), {"ok": True, "generation": 1}, _frame(0)]
-    with pytest.raises(RunnerError, match="旧局代号"), fl.fl16_backend() as backend:
+    with pytest.raises(RunnerError, match="旧局代号"), _session(transport) as backend:
         backend.create_match(_match())
         backend.create_match(_match())
     assert transport.closed and transport.sent[-2] == "close 1"
@@ -240,7 +245,7 @@ def test_configure_rechecks_loaded_deck(transport, key):
     raw = _frame(0)
     raw["ordinary"]["players"][0]["deck"][0][key] += 1
     transport.replies.append(raw)
-    with pytest.raises(RunnerError, match="牌序或等级"), fl.fl16_backend() as backend:
+    with pytest.raises(RunnerError, match="牌序或等级"), _session(transport) as backend:
         backend.create_match(_match())
 
 
@@ -248,7 +253,7 @@ def test_configure_rechecks_loaded_deck(transport, key):
                                     {"cardParameter": 12}, {"async": False}])
 def test_inconsistent_receipt_invalidates_decision(transport, change):
     transport.replies += [_frame(0), _frame(130), {**_receipt(), **change}, {"ok": True, "generation": 1}]
-    with fl.fl16_backend() as backend:
+    with _session(transport) as backend:
         backend.create_match(_match())
         backend.step(130)
         with pytest.raises(RunnerError, match="动作回执"):
@@ -261,7 +266,7 @@ def test_inconsistent_receipt_invalidates_decision(transport, change):
 @pytest.mark.parametrize("broken", [b"", b"{}", b'{"ok":true,"ignored":NaN}\n', b"x" * (1024 * 1024 + 2)])
 def test_no_retry_after_uncertain_action(transport, broken):
     transport.replies += [_frame(0), _frame(130), broken]
-    with pytest.raises(RunnerError, match="连接已关闭"), fl.fl16_backend() as backend:
+    with pytest.raises(RunnerError, match="连接已关闭"), _session(transport) as backend:
         backend.create_match(_match())
         backend.step(130)
         backend.queue_hand_action_at(HandAction(0, 0, 4500, 9000))
@@ -275,7 +280,7 @@ def test_repeated_terminal_read_must_be_identical(transport):
     status = {"ok": True, "generation": 1, "tick": 130, "finalized": True,
               "worldResultRaw": 0, "matchSha256": terminal["matchSha256"]}
     transport.replies += [_frame(0), terminal, status, changed]
-    with pytest.raises(RunnerError, match="同一终局拍"), fl.fl16_backend() as backend:
+    with pytest.raises(RunnerError, match="同一终局拍"), _session(transport) as backend:
         backend.create_match(_match())
         backend.step(130)
         backend.verify_training_result()
@@ -307,7 +312,7 @@ def test_champion_bound_to_native_owner_charges_and_elixir(transport):
     transport.replies += [_frame(0), frame,
                           {"ok": True, "async": True, "executeTick": 211, "queuedTick": 210,
                            "owner": 0, "generation": 1}, used, {"ok": True, "generation": 1}]
-    with fl.fl16_backend() as backend:
+    with _session(transport) as backend:
         backend.create_match(_match())
         backend.step(210)
         ready, = backend.observe_atomic().snapshot.players[0].ability_runtime
@@ -336,9 +341,9 @@ def test_repeated_checks_require_active_file_watch(transport, watch):
     if watch is not None:
         remote["file_watch"] = watch
     transport.replies.extend([deepcopy(remote), deepcopy(remote), dict(remote, content_sha256="f" * 64)])
-    with open_offline_backend(fl.FACTORY) as backend:
+    with _session(transport, pinned=True) as backend:
         backend._verify_identity()
         backend._verify_identity(full=True)
-        assert transport.sent == ["ready", "describe", "confirm" if watch else "describe", "describe"]
+        assert transport.sent == ["describe", "confirm" if watch else "describe", "describe"]
         with pytest.raises(RunnerError, match="指纹"):
             backend._verify_identity()

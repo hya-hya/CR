@@ -1,5 +1,6 @@
 """强化学习的概率、梯度、阵营和终局契约。"""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,7 +8,7 @@ import pytest
 import torch
 
 from native_runner.contracts import ActionMaskV1, EventV1, ObservationTier, ObservationV1, TerminalV1
-from native_runner.training.replay252k import reinforcement as rl
+from native_runner.training.replay252k import duel, reinforcement as rl
 from native_runner.training.replay252k.model import Policy
 
 START = (0,) * 7
@@ -53,14 +54,18 @@ class ContractEnv:
         self.truncated = truncated
 
     def reset(self, **kwargs):
+        assert kwargs["options"]["decision_ticks"] == 1
         self.tick = 90
         return {i: observation(i, self.tick) for i in range(2)}, {}
 
     def step(self, commands, **kwargs):
-        self.tick += 5
-        done = self.tick == 105
+        assert all(cmd.next_decision_ticks == 1 for cmd in commands.values())
+        self.tick += 1
+        done = self.tick == 93
         events = []
         for i, cmd in commands.items():
+            if cmd.kind == rl.ActionKind.WAIT:
+                continue
             assert cmd.target_grid != (0, 0)
             x, y = cmd.target_grid
             events.append(EventV1(self.tick, "action_executed", owner=i, card_id=cmd.hand_slot + 2,
@@ -83,7 +88,7 @@ def test_ppo_two_sides_and_shared_encoder():
     assert len(rows) == 6 and report["result"] == [1, -1]
     assert rows[2].advantage == 1 and rows[5].advantage == -1
     mix = rl.RECIPE["mc_mix"]
-    assert rows[0].advantage == pytest.approx((1 - mix) * (.9997 * .95) ** 2 + mix * .9997 ** 2)
+    assert rows[0].advantage == pytest.approx((1 - mix) * (.9997 * .95) ** .4 + mix * .9997 ** .4)
     params = [model.emb[0].weight, model.card[2].weight, model.other[2].weight, heads.value.weight]
     before = [p.detach().clone() for p in params]
     optimizer = torch.optim.AdamW([*model.parameters(), *heads.parameters()], lr=1e-6, weight_decay=0)
@@ -109,20 +114,20 @@ def test_wait_probability_and_checkpoint_contract():
         rl.validate({"reinforcement": {"steps": 0}})
 
 
-def test_round_evidence_and_fresh_games(monkeypatch):
+def test_round_evidence_and_fresh_games():
     model, heads = Policy(), rl.Heads()
     heads.gate.bias.data.fill_(30.)
     opt = torch.optim.AdamW([*model.parameters(), *heads.parameters()], lr=1e-6, weight_decay=0)
-    original = rl.collect
-
-    def collect(env, policy, modules, vocab, match, runtime):
+    rng = np.random.default_rng(193)
+    games, decisions = [], []
+    for seed in rng.choice(2**31 - 1, 2, replace=False):
+        match = rl.MatchConfig(deck0=duel.HOG, deck1=duel.HOG, seed=int(seed)+1, location=15000000)
         assert match.deck0 == match.deck1 and len(match.deck0) == 8
-        assert set(vocab) == set(match.deck0)
-        return original(env, policy, modules, {2: 2, 3: 3}, match, runtime)
-
-    monkeypatch.setattr(rl, "collect", collect)
-    data = rl.run(ContractEnv(), RUNTIME, model, heads, opt, ["<技能>", *rl.DECK],
-                  2, np.random.default_rng(193), torch.tensor([24., 120., 12.]))
+        rows, game = rl.collect(ContractEnv(), model, heads, {2: 2, 3: 3}, match, RUNTIME)
+        games.append(game)
+        decisions.extend(rows)
+    data = dict(recipe=rl.RECIPE, runtime=RUNTIME, games=games, matches=2, decisions=len(decisions),
+                offline_plays=24, awr=5., value_mse=.5, **rl.update(model, heads, opt, decisions, rng))
     rl.validate({"reinforcement": data})
     assert data["decisions"] == 12 and data["matches"] == 2
     assert data["games"][0]["seed"] != data["games"][1]["seed"]
@@ -164,9 +169,9 @@ def test_tiebreak_waits_but_pays_last_decision():
                     continue
                 assert command.kind == rl.ActionKind.PLAY_CARD
                 x, y = command.target_grid
-                events.append(EventV1(5996, "action_executed", owner=owner, card_id=command.hand_slot+2,
+                events.append(EventV1(self.tick + 1, "action_executed", owner=owner, card_id=command.hand_slot+2,
                                       position=(1000*x+500, 1000*y+500)))
-            self.tick = min(self.tick + 5, 6144)
+            self.tick += 1
             done = self.tick == 6144
             terminal = TerminalV1(True, 0, (1., -1.), "test", self.tick) if done else None
             return ({i: observation(i, self.tick, terminal, events) for i in (0, 1)},
@@ -175,10 +180,10 @@ def test_tiebreak_waits_but_pays_last_decision():
     heads = rl.Heads()
     heads.gate.bias.data.fill_(100.)
     rows, game = rl.collect(Tiebreak(), Policy(), heads, {2: 2, 3: 3}, SimpleNamespace(seed=1), RUNTIME)
-    assert len(rows) == game["executed"] == 2
-    for i, row in enumerate(rows):
-        assert row.duration == pytest.approx((6144-5995) / 5)
-        assert row.reward == pytest.approx((-1)**i * rl.RECIPE["gamma"]**29)
+    assert len(rows) == game["executed"] == 10
+    for i, row in enumerate(rows[4::5]):
+        assert row.duration == pytest.approx((6144-5999) / 5)
+        assert row.reward == pytest.approx((-1)**i * rl.RECIPE["gamma"]**(144 / 5))
 
 
 @pytest.mark.parametrize("with_cells", [False, True])
@@ -205,7 +210,6 @@ def test_last_rotation_matches_every_prefix(with_cells):
 
 @pytest.mark.parametrize("owner", [0, 1])
 def test_decision_cache_reuses_only_history(owner):
-    from dataclasses import replace
     from unittest.mock import patch
 
     torch.manual_seed(81)
@@ -326,8 +330,6 @@ def test_shared_prefix_policy_matches_independent_gradients(device):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA 采样图")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_gate_graph_preserves_rng_and_actions(dtype):
-    from dataclasses import replace
-
     model = Policy().cuda().to(dtype).eval()
     heads = rl.Heads().cuda().to(dtype)
     base = observation(1, 90)
@@ -380,3 +382,35 @@ def test_actor_graph_isolates_sides_and_refreshes_parameters(double):
         actual, after = sample(True)
         assert actual == expected and torch.equal(before, after)
         assert list(actor.graphs) == [2]
+
+
+def test_policy_controls_wait_on_each_native_tick():
+    # 两侧分别在第 91、92 拍出牌，检验连续等待与五拍窗口内部的行动。
+    class TimingEnv(ContractEnv):
+        def step(self, commands, **kwargs):
+            for owner, cmd in commands.items():
+                assert (cmd.kind == rl.ActionKind.PLAY_CARD) == (self.tick == 91 + owner)
+            obs, *rest = super().step(commands, **kwargs)
+            for owner, view in obs.items():
+                reasons = {"effective_elixir": 10 if self.tick == 91 + owner else 8}
+                obs[owner] = replace(view, action_mask=replace(view.action_mask, reasons=reasons))
+            return obs, *rest
+
+    model, heads = Policy(), rl.Heads()
+    with torch.no_grad():
+        heads.gate.weight[0, -1] = 1000.
+        heads.gate.bias.fill_(-900.)
+    rows, report = rl.collect(TimingEnv(), model, heads, {2: 2, 3: 3}, SimpleNamespace(seed=1), RUNTIME)
+    assert report["executed"] == 2
+    assert [bool(row.card) for row in rows] == [False, True, False, False, False, True]
+    assert [row.duration for row in rows] == pytest.approx([.2] * 6)
+
+
+def test_missing_native_tick_is_rejected():
+    class Missing(ContractEnv):
+        def step(self, commands, **kwargs):
+            self.tick += 1
+            return super().step(commands, **kwargs)
+
+    with pytest.raises(ValueError, match="拍不连续"):
+        rl.collect(Missing(), Policy(), rl.Heads(), {2: 2, 3: 3}, SimpleNamespace(seed=1), RUNTIME)

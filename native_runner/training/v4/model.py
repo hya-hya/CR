@@ -455,8 +455,12 @@ class UniversalCardPolicyV4(nn.Module):
             batch = batch.trim_il_padding()
         if self.config.lane_encoder:
             return self.lane_encoder(batch)
-        effect_memory = self.effect_encoder.all_effects()
-        profile_memory = self.mechanic_profile_encoder(effect_memory)
+        effect_memory = getattr(self, "frozen_effect_memory", None)
+        if effect_memory is None:
+            effect_memory = self.effect_encoder.all_effects()
+            profile_memory = self.mechanic_profile_encoder(effect_memory)
+        else:
+            profile_memory = self.frozen_profile_memory
         child_effects, tower_effects = self.active_effect_encoder(
             batch.active_effects,
             effect_memory=effect_memory,
@@ -641,12 +645,12 @@ class UniversalCardPolicyV4(nn.Module):
             episode_start=episode_start, critic_priv_vec=priv_vec,
         )
 
-    def _decoder_context(self, base: Tensor, encoded: EncodedObservationV4) -> Tensor:
+    def _decoder_context(self, base: Tensor, token_memory: Tensor, token_mask: Tensor) -> Tensor:
         attended, _ = self.cross_attention(
             base.unsqueeze(1),
-            encoded.token_memory,
-            encoded.token_memory,
-            key_padding_mask=~encoded.token_mask,
+            token_memory,
+            token_memory,
+            key_padding_mask=~token_mask,
             need_weights=False,
         )
         return self.decoder_norm(base + attended[:, 0])
@@ -777,7 +781,8 @@ class UniversalCardPolicyV4(nn.Module):
         skip_wait_actions: bool = False,
         skip_unused_second: bool = False,
         uniforms: Tensor | None = None,
-    ) -> PolicyOutputV4:
+        teacher_rows: Tensor | None = None,
+    ) -> PolicyOutputV4 | ActionSequenceV4:
         def choose(distribution: Categorical, index: int) -> Tensor:
             if uniforms is None:
                 return self._choice(distribution, sample=sample)
@@ -788,48 +793,45 @@ class UniversalCardPolicyV4(nn.Module):
             return torch.where(draw[:, 0] < 0, distribution.logits.argmax(dim=-1), picked)
 
         config = self.config
-        candidates = batch.candidates
+        actions_only = teacher_rows is not None
+        candidates = batch.candidates if teacher_rows is None else batch.candidates.index_select(teacher_rows)
         batch_size, candidate_count = candidates.mask.shape
-        device = context.policy_context.device
-        dtype = context.policy_context.dtype
+        policy_context = context.policy_context
+        remaining_time = batch.match_scalars[:, REMAINING_TIME]
+        token_memory, token_mask = context.encoded.token_memory, context.encoded.token_mask
+        if teacher_rows is not None:
+            policy_context = policy_context.index_select(0, teacher_rows)
+            remaining_time = remaining_time.index_select(0, teacher_rows)
+            token_memory = token_memory.index_select(0, teacher_rows)
+            token_mask = token_mask.index_select(0, teacher_rows)
+        device, dtype = policy_context.device, policy_context.dtype
         if forced_actions is not None:
             if validate:
                 forced_actions.validate(config, candidate_count=candidate_count)
 
         initial_legal = ShadowCandidateLegality.initial_mask(candidates)
-        gate_logits = self.gate_head(context.policy_context)
-        gate_mask = torch.stack(
-            (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
-        )
-        gate_distribution = _distribution(gate_logits, mask=gate_mask, temperature=gate_temperature, validate=validate)
-        # Gate 诊断张量按需挂进输出：CUDA Graph capture 时一并入图，
-        # replay 后零额外 forward 即可取（capture 内禁止 .item()/.cpu()）。
-        # PPO rollout/evaluate 走默认 False——诊断成本训练侧不付。
-        gate_diag = (
-            GateDiagV4(
-                logits=gate_logits,
-                probs=gate_distribution.probs,
-                act_allowed=gate_mask[:, 1],
-                legal_candidate_count=initial_legal.to(torch.long).sum(dim=-1),
+        if actions_only:
+            gate = torch.full((batch_size,), GATE_ACT, device=device, dtype=torch.long)
+        else:
+            gate_logits = self.gate_head(policy_context)
+            gate_mask = torch.stack(
+                (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
             )
-            if include_gate_diag
-            else None
-        )
-        if forced_actions is not None and preselected_gate is not None:
-            raise ValueError("forced actions and a preselected gate are mutually exclusive")
-        gate = (
-            forced_actions.gate
-            if forced_actions is not None
-            else preselected_gate
-            if preselected_gate is not None
-            else choose(gate_distribution, 0)
-        )
-        if tuple(gate.shape) != (batch_size,):
-            raise ValueError("preselected gate has the wrong batch shape")
-        if validate and torch.any(~gate_mask.gather(1, gate[:, None])[:, 0]):
-            raise ValueError("stored gate choice is illegal")
-        gate_log_prob = gate_distribution.log_prob(gate)
-        gate_entropy = gate_distribution.entropy()
+            gate_distribution = _distribution(gate_logits, mask=gate_mask, temperature=gate_temperature, validate=validate)
+            gate_diag = GateDiagV4(
+                logits=gate_logits, probs=gate_distribution.probs, act_allowed=gate_mask[:, 1],
+                legal_candidate_count=initial_legal.to(torch.long).sum(dim=-1),
+            ) if include_gate_diag else None
+            if forced_actions is not None and preselected_gate is not None:
+                raise ValueError("forced actions and a preselected gate are mutually exclusive")
+            gate = (forced_actions.gate if forced_actions is not None else preselected_gate
+                    if preselected_gate is not None else choose(gate_distribution, 0))
+            if tuple(gate.shape) != (batch_size,):
+                raise ValueError("preselected gate has the wrong batch shape")
+            if validate and torch.any(~gate_mask.gather(1, gate[:, None])[:, 0]):
+                raise ValueError("stored gate choice is illegal")
+            gate_log_prob = gate_distribution.log_prob(gate)
+            gate_entropy = gate_distribution.entropy()
         act = gate == GATE_ACT
         if skip_wait_actions and forced_actions is not None:
             active = act.nonzero(as_tuple=False).flatten()
@@ -877,30 +879,28 @@ class UniversalCardPolicyV4(nn.Module):
         candidate_uid = torch.full_like(candidate_index, -1)
         target_cell = torch.full_like(candidate_index, -1)
         delay_offset_bin = torch.full_like(candidate_index, -1)
-        candidate_log_prob = torch.zeros(batch_size, config.max_micro_actions, dtype=dtype, device=device)
-        candidate_entropy = torch.zeros_like(candidate_log_prob)
-        target_log_prob = torch.zeros_like(candidate_log_prob)
-        target_entropy = torch.zeros_like(candidate_log_prob)
-        delay_offset_log_prob = torch.zeros_like(candidate_log_prob)
-        delay_offset_log_probs = torch.zeros(
-            batch_size, config.max_micro_actions, len(config.delay_offset_ms), dtype=dtype, device=device
-        )
-        delay_offset_legal_mask = torch.zeros(
-            batch_size, config.max_micro_actions, len(config.delay_offset_ms), dtype=torch.bool, device=device
-        )
-        delay_offset_entropy = torch.zeros_like(candidate_log_prob)
-        continue_log_prob = torch.zeros(batch_size, dtype=dtype, device=device)
-        continue_entropy = torch.zeros_like(continue_log_prob)
-        board_cells = config.board_width * config.board_height
-        target_log_probs = torch.zeros(
-            batch_size, config.max_micro_actions, board_cells, dtype=dtype, device=device
-        )
-        search_topk = (
-            torch.full((batch_size, config.max_micro_actions, self._ppo_search_topk), -1,
-                       dtype=torch.long, device=device)
-            if sample and self._ppo_search_topk > 0
-            else None
-        )
+        if not actions_only:
+            candidate_log_prob = torch.zeros(batch_size, config.max_micro_actions, dtype=dtype, device=device)
+            candidate_entropy = torch.zeros_like(candidate_log_prob)
+            target_log_prob = torch.zeros_like(candidate_log_prob)
+            target_entropy = torch.zeros_like(candidate_log_prob)
+            delay_offset_log_prob = torch.zeros_like(candidate_log_prob)
+            delay_offset_log_probs = torch.zeros(
+                batch_size, config.max_micro_actions, len(config.delay_offset_ms), dtype=dtype, device=device
+            )
+            delay_offset_legal_mask = torch.zeros_like(delay_offset_log_probs, dtype=torch.bool)
+            delay_offset_entropy = torch.zeros_like(candidate_log_prob)
+            continue_log_prob = torch.zeros(batch_size, dtype=dtype, device=device)
+            continue_entropy = torch.zeros_like(continue_log_prob)
+            board_cells = config.board_width * config.board_height
+            target_log_probs = torch.zeros(
+                batch_size, config.max_micro_actions, board_cells, dtype=dtype, device=device
+            )
+            search_topk = (
+                torch.full((batch_size, config.max_micro_actions, self._ppo_search_topk), -1,
+                           dtype=torch.long, device=device)
+                if sample and self._ppo_search_topk > 0 else None
+            )
 
         card_memory = (
             self.response_encoder(context.policy_context, context.encoded)
@@ -910,10 +910,12 @@ class UniversalCardPolicyV4(nn.Module):
             self.placement_encoder(batch, context.encoded)
             if self.config.lane_encoder else context.encoded.spatial_memory
         )
-        decoder_base = self.decoder_initial(context.policy_context)
-        decoder_context = self._decoder_context(decoder_base, context.encoded)
+        if teacher_rows is not None:
+            card_memory = card_memory.index_select(0, teacher_rows)
+            spatial_memory = spatial_memory.index_select(0, teacher_rows)
+        decoder_base = self.decoder_initial(policy_context)
+        decoder_context = self._decoder_context(decoder_base, token_memory, token_mask)
         active = act
-        first_action_embedding = torch.zeros(batch_size, 128, dtype=dtype, device=device)
         second = torch.zeros(batch_size, dtype=torch.bool, device=device)
 
         legal_candidates = initial_legal
@@ -971,7 +973,7 @@ class UniversalCardPolicyV4(nn.Module):
                 delay_offset_mask &= self._inference_delay_offset_mask[None]
             delay_distribution = _distribution(
                 self._delay_offset_logits(
-                    decoder_context, selected_memory, target_feature, batch.match_scalars[:, REMAINING_TIME],
+                    decoder_context, selected_memory, target_feature, remaining_time,
                 ),
                 mask=delay_offset_mask,
                 temperature=action_temperature,
@@ -985,27 +987,22 @@ class UniversalCardPolicyV4(nn.Module):
             )
             if validate and torch.any(active & ~delay_offset_mask.gather(1, selected_delay[:, None])[:, 0]):
                 raise ValueError("stored delay offsets must preserve action order")
-            selected_action_embedding = self._action_embedding(selected_memory, target_feature, selected_delay)
-
-            selected_log_prob = candidate_distribution.log_prob(selected_candidate)
-            selected_target_log_prob = location_distribution.log_prob(selected_target.clamp_min(0))
-            selected_delay_log_prob = delay_distribution.log_prob(selected_delay)
-            candidate_log_prob[:, step] = selected_log_prob * active
-            candidate_entropy[:, step] = candidate_distribution.entropy() * active
-            target_log_prob[:, step] = selected_target_log_prob * grid
-            target_entropy[:, step] = location_distribution.entropy() * grid
-            target_log_probs[:, step] = location_distribution.logits
-            if search_topk is not None:
-                k = min(self._ppo_search_topk, board_cells)
-                search_topk[:, step, :k] = torch.where(
-                    grid[:, None],
-                    location_distribution.logits.topk(k, dim=-1).indices,
-                    torch.full((batch_size, k), -1, dtype=torch.long, device=device),
-                )
-            delay_offset_log_prob[:, step] = selected_delay_log_prob * active
-            delay_offset_log_probs[:, step] = delay_distribution.logits
-            delay_offset_legal_mask[:, step] = delay_offset_mask
-            delay_offset_entropy[:, step] = delay_distribution.entropy() * active
+            if not actions_only:
+                candidate_log_prob[:, step] = candidate_distribution.log_prob(selected_candidate) * active
+                candidate_entropy[:, step] = candidate_distribution.entropy() * active
+                target_log_prob[:, step] = location_distribution.log_prob(selected_target.clamp_min(0)) * grid
+                target_entropy[:, step] = location_distribution.entropy() * grid
+                target_log_probs[:, step] = location_distribution.logits
+                if search_topk is not None:
+                    k = min(self._ppo_search_topk, board_cells)
+                    search_topk[:, step, :k] = torch.where(
+                        grid[:, None], location_distribution.logits.topk(k, dim=-1).indices,
+                        torch.full((batch_size, k), -1, dtype=torch.long, device=device),
+                    )
+                delay_offset_log_prob[:, step] = delay_distribution.log_prob(selected_delay) * active
+                delay_offset_log_probs[:, step] = delay_distribution.logits
+                delay_offset_legal_mask[:, step] = delay_offset_mask
+                delay_offset_entropy[:, step] = delay_distribution.entropy() * active
             candidate_index[:, step] = torch.where(active, selected_candidate, candidate_index[:, step])
             selected_uid = candidates.uid.gather(1, selected_candidate[:, None])[:, 0]
             candidate_uid[:, step] = torch.where(active, selected_uid, candidate_uid[:, step])
@@ -1013,7 +1010,7 @@ class UniversalCardPolicyV4(nn.Module):
             delay_offset_bin[:, step] = torch.where(active, selected_delay, delay_offset_bin[:, step])
 
             if step == 0:
-                first_action_embedding = selected_action_embedding
+                first_action_embedding = self._action_embedding(selected_memory, target_feature, selected_delay)
                 shadow.apply(active, selected_candidate, selected_target, selected_delay, step=step,
                              fixed_shape=uniforms is not None)
                 remaining_mask = shadow.candidate_mask()
@@ -1037,8 +1034,9 @@ class UniversalCardPolicyV4(nn.Module):
                 )
                 if validate and torch.any(act & (continue_choice == 1) & ~remaining_mask.any(dim=-1)):
                     raise ValueError("stored SECOND choice has no legal candidate")
-                continue_log_prob = continue_distribution.log_prob(continue_choice) * act
-                continue_entropy = continue_distribution.entropy() * act
+                if not actions_only:
+                    continue_log_prob = continue_distribution.log_prob(continue_choice) * act
+                    continue_entropy = continue_distribution.entropy() * act
                 second = act & (continue_choice == 1)
                 active = second
                 if skip_unused_second and forced_actions is not None and not second.any():
@@ -1046,7 +1044,7 @@ class UniversalCardPolicyV4(nn.Module):
                     continue_log_prob = continue_log_prob + self.decoder_step(autoregressive).sum(-1) * 0.0
                     break
                 decoder_context = self._decoder_context(
-                    decoder_base + self.decoder_step(autoregressive), context.encoded
+                    decoder_base + self.decoder_step(autoregressive), token_memory, token_mask
                 )
 
         micro_action_count = act.to(torch.long) + second.to(torch.long)
@@ -1060,6 +1058,8 @@ class UniversalCardPolicyV4(nn.Module):
         )
         if validate:
             actions.validate(config, candidate_count=candidate_count)
+        if actions_only:
+            return actions
         components = ActionEvaluationComponentsV4(
             gate_log_prob=gate_log_prob,
             gate_entropy=gate_entropy,
@@ -1177,12 +1177,19 @@ class UniversalCardPolicyV4(nn.Module):
             )
         return self._select_action(batch, context, sample=self.ppo_rollout_sampling, validate=validate)
 
-    def sample_after_preselected_act(
-        self, batch: UniversalSemanticBatchV4, context: PolicyContextV4, *, validate: bool = True
-    ) -> PolicyOutputV4:
-        """Sample downstream heads for rows whose gate is already ACT."""
-        return self._select_action(
-            batch, context, sample=self.ppo_rollout_sampling, validate=validate, preselected_act=True
+    def decode_teacher_actions(
+        self, batch: UniversalSemanticBatchV4, context: PolicyContextV4, rows: Tensor,
+    ) -> ActionSequenceV4:
+        """在原顺序解码已选出手的老师视角，保留各采样头的随机数消耗。"""
+        if self.config.lane_encoder or self.training:
+            raise ValueError("教师动作解码需要评估模式的原版 V4")
+        sample = self.ppo_rollout_sampling
+        return self._decode(
+            batch, context, sample=sample, forced_actions=None, validate=False,
+            gate_temperature=self.ppo_gate_temperature if sample else 1.0,
+            action_temperature=self.ppo_action_temperature if sample else 1.0,
+            continue_temperature=self.ppo_continue_temperature if sample else 1.0,
+            action_mix=self.ppo_action_mix if sample else 0.0, teacher_rows=rows,
         )
 
     def act_after_preselected_act(

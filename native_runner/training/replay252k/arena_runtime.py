@@ -1,4 +1,4 @@
-"""固定全量训练的环境来源。独立离线实验与国际服原生训练分开记账。"""
+"""核验 FL Royale 离线训练环境，并按历史配方复核旧记录。"""
 
 import gzip
 import hashlib
@@ -8,10 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from zipfile import ZipFile
 
 import zstandard
@@ -30,6 +27,26 @@ def baseline():
     return ri.load_runtime_manifest(path)
 
 
+def _adb(serial: str | None, *args: str, timeout=60, check=True):
+    command = ["adb", *(["-s", serial] if serial else []), *args]
+    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+    if check and result.returncode:
+        raise RuntimeError(f"ADB {args[0]} 失败，{result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout.strip()
+
+
+def _select_serial(requested):
+    lines = _adb(None, "devices").splitlines()
+    devices = [parts[0] for line in lines if len(parts := line.split()) >= 2 and parts[1] == "device"]
+    if requested is not None:
+        if requested not in devices:
+            raise RuntimeError("指定的 ADB 设备未连接或未授权")
+        return requested
+    if len(devices) != 1:
+        raise RuntimeError("需要唯一的已授权 ADB 设备，多设备请设置 FL_TRAINING_SERIAL")
+    return devices[0]
+
+
 def _guest(*args):
     return subprocess.run(
         ["sudo", "-n", "waydroid", "shell", "--", *args], check=True, capture_output=True, text=True, timeout=30
@@ -40,7 +57,6 @@ def check_reference(reference, serial):
     """核对本机实战参考环境，不能据此宣称两个 ABI 的引擎逐拍相同。"""
     from fl_royale.tools.engine_profiles import V16
     from native_runner.training.v4.offline_backend_fl16 import RUNTIME_FINGERPRINT
-    from tools.ppo_fl16_common import _adb
 
     if reference["engine_sha256"] != ri.ENGINE_16_635_1_SHA256:
         raise ValueError("独立离线实验仅支持 16.635.1 实战基准")
@@ -94,43 +110,6 @@ def check_reference(reference, serial):
         raise ValueError("本机与实战基准不同：" + ", ".join(diff))
 
 
-@contextmanager
-def independent(workdir, reference):
-    from native_runner.training.v4.offline_backend import open_offline_backend
-    from native_runner.training.v4.offline_backend_fl16 import FACTORY
-    from tools.ppo_fl16_common import DEFAULT_APK, _select_serial, training_device
-
-    args = SimpleNamespace(
-        serial=_select_serial(None), apk=DEFAULT_APK, build=False, install=False, startup_timeout=120
-    )
-    check_reference(reference, args.serial)
-    with training_device(args, workdir / "traces") as proof, open_offline_backend(FACTORY) as native:
-        record = {
-            "mode": "fl16-offline",
-            "live_reference": reference,
-            "backend": native.identity,
-            "apk_sha256": proof["apk_sha256"],
-            "exact_match": False,
-        }
-        identity = {**record, "sha256": content_hash(record)}
-        verify_record(identity, record["mode"], identity["sha256"])
-
-        def recheck():
-            from tools.ppo_fl16_common import _check_installed
-
-            # 三份独立输入同时计算完整摘要。仅当前线程使用训练连接，全部通过才继续。
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                client = pool.submit(check_reference, reference, args.serial)
-                package = pool.submit(_check_installed, args.serial, proof)
-                native._verify_identity(full=True)
-                client.result()
-                package.result()
-            if native.identity != record["backend"]:
-                raise ValueError("独立训练桥身份已变化")
-
-        yield native, identity, recheck
-
-
 def verify_record(record, mode, runtime):
     """复核时使用当轮留档，不依赖当前设备。"""
     if mode == "intl":
@@ -138,6 +117,9 @@ def verify_record(record, mode, runtime):
             raise ValueError("国际服训练指纹与记录不一致")
         ri.require_supported_engine(record)
         return
+    if mode == "fl16-offline" and record.get("mode") == "fl16-x86-benchmark":
+        from .x86_arena import verify as verify_x86
+        return verify_x86(record, runtime)
     from fl_royale.tools.engine_profiles import V16
     from native_runner.training.v4.offline_backend import _validated_identity
     from native_runner.training.v4.offline_backend_fl16 import PACKAGE, RUNTIME_FINGERPRINT
@@ -209,9 +191,9 @@ def archive_trace(evidence, backend):
 def space_check(directory, games):
     # 按实测大局预留空间，运行中继续检查。保留写断点和日志的余量。
     free = shutil.disk_usage(directory).free
-    estimate = games * 192 * 1024 + 2**30
+    estimate = games * 1024**2 + 2**30
     if free < estimate:
-        raise OSError(f"轨迹卷可用 {free / 2**30:.1f} GiB，按每局 192 KiB 预计需 {estimate / 2**30:.1f} GiB")
+        raise OSError(f"轨迹卷可用 {free / 2**30:.1f} GiB，按每局 1 MiB 预计需 {estimate / 2**30:.1f} GiB")
 
 
 def verify_trace(out, game):
@@ -227,3 +209,28 @@ def verify_trace(out, game):
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != evidence.get("trace_sha256"):
             raise ValueError("原生轨迹摘要不符")
+
+
+def state_digest(*modules):
+    """按名称、形状、类型和原始字节核对权重与优化器，排除序列化文件元数据。"""
+    import torch
+
+    digest = hashlib.sha256()
+
+    def visit(item):
+        if isinstance(item, torch.Tensor):
+            value = item.detach().cpu().contiguous()
+            visit((str(value.dtype), tuple(value.shape)))
+            digest.update(value.numpy().tobytes())
+        elif isinstance(item, dict):
+            visit(list(item.items()))
+        elif isinstance(item, (list, tuple)):
+            visit(len(item))
+            for part in item:
+                visit(part)
+        else:
+            digest.update(json.dumps(item, allow_nan=False).encode() + b"\0")
+
+    for module in modules:
+        visit(module.state_dict())
+    return digest.hexdigest()

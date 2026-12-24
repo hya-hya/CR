@@ -739,7 +739,8 @@ def test_candidate_permutation_is_equivariant_and_uid_replays() -> None:
     original_context = model(batch, state)
     original_decoder = model._decoder_context(
         model.decoder_initial(original_context.policy_context),
-        original_context.encoded,
+        original_context.encoded.token_memory,
+        original_context.encoded.token_mask,
     )
     original_logits = model.candidate_logits(
         original_decoder,
@@ -755,7 +756,8 @@ def test_candidate_permutation_is_equivariant_and_uid_replays() -> None:
     permuted_context = model(permuted_batch, state)
     permuted_decoder = model._decoder_context(
         model.decoder_initial(permuted_context.policy_context),
-        permuted_context.encoded,
+        permuted_context.encoded.token_memory,
+        permuted_context.encoded.token_mask,
     )
     permuted_logits = model.candidate_logits(
         permuted_decoder,

@@ -1,11 +1,13 @@
-"""速猪纯神经策略。旧模型仅提供共享历史编码器和训练对手，所有动作头重新学习。"""
+"""速猪纯神经策略。事件策略和局势网络共同学习时机、选牌和落点。"""
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from . import tactics
 from .model import D
+from .training_core import ops
 
-RECIPE = dict(version=4, board=tactics.BOARD, past_windows=12, windows=1, prior_decay=0., lr=.0003)
+RECIPE = {"version": 4, "board": tactics.BOARD, "past_windows": 12, "windows": 1, "prior_decay": 0., "lr": .0003}
 BASELINE = "cfb11873b38187506c9f4c07383cd2554ace171f18487f262d6eb51367115022"
 CLEAN = "851bf35ca14713f3a9a31fc6413e0c82496daa7697979208ac05c4e37cce207e"
 
@@ -40,7 +42,21 @@ class Towers(nn.Module):
 
 class NeuralTactics(nn.Module):
     """可见牌序和时钟产生对手表征，供选牌、等待、落点与价值共同使用。"""
-    score = tactics.Tactics.score
+
+    def score(self, heads, parts, board, elixir, cards, played, cells, legal, weights):
+        logits, h, u, previous = parts
+        scores, gate, value, z = self(board, elixir, h, logits)
+        gate = gate + heads.gate(torch.cat((h, elixir), 1)).squeeze(1)
+        value = value + heads.value(h).squeeze(1)
+        logp = F.logsigmoid(torch.where(cards != 0, gate, -gate))
+        if played.numel():
+            chosen = cards[played]
+            prior = None if previous is None else previous[played]
+            grid = self.grid(z[played], u[played], prior, chosen, legal, weights)
+            extra = (scores[played].log_softmax(1).gather(1, chosen[:, None])
+                     + grid.log_softmax(1).gather(1, cells[:, None]))
+            logp = logp.index_add(0, played, extra[:, 0])
+        return logp, value
 
     def __init__(self, *, towers=False, sequence=False, champion=False):
         super().__init__()
@@ -91,7 +107,7 @@ class NeuralTactics(nn.Module):
             for layer in (self.events, self.scout, self.predict):
                 layer.requires_grad_(False)
 
-    def context(self, board, elixir, h):
+    def context(self, board, elixir, h, *, condition=None):
         clock = torch.cat((board[:, :1] / 6000., torch.log1p(board[:, 1:2].float()) / 5.), 1)
         if self.events is not None:
             recent = board[:, tactics.BOARD:]
@@ -99,15 +115,18 @@ class NeuralTactics(nn.Module):
             h = torch.cat((self.events(recent[:, :8].long()).flatten(1), torch.log1p(elapsed)), 1)
         scout = self.scout(torch.cat((h, clock), 1))
         estimate = self.predict(scout).view(-1, 7, 124)
-        belief = self.belief(estimate.softmax(-1).flatten(1))
+        probabilities = estimate.softmax(-1)
+        if condition is not None:
+            probabilities = condition(probabilities)
+        belief = self.belief(probabilities.flatten(1))
         hand = self.hand(board[:, 2:6].long()).sum(1)
         hp, forces = board[:, 6:12].float(), board[:, 18:tactics.BOARD].float()
         z = self.encode(torch.cat((clock, elixir, hand, hp / 4000., hp / board[:, 12:18].clamp_min(1),
                                    torch.log1p(forces[:, ::2]), torch.log1p(forces[:, 1::2] / 1000.), scout, belief), 1))
         return z, estimate
 
-    def forward(self, board, elixir, h, logits):
-        z, _ = self.context(board, elixir, h)
+    def forward(self, board, elixir, h, logits, *, condition=None):
+        z, _ = self.context(board, elixir, h, condition=condition)
         if self.towers is not None:
             z = z + self.towers(board, ~logits.isneginf())
         if self.pace is not None:
@@ -122,59 +141,61 @@ class NeuralTactics(nn.Module):
     def grid(self, z, u, previous, cards, legal, weights):
         logits = self.spatial(cards) + self.place(torch.cat((z, self.card(cards)), 1))
         if self.pace is not None:
-            logits = logits + tactics.ops().placement(u, previous, cards, legal, weights)
+            logits = logits + ops().placement(u, previous, cards, legal, weights)
         return logits.masked_fill(~legal, -torch.inf)
 
 
-@torch.no_grad()
-def reset(model, heads, parent, clean):
-    """恢复人工校准前的输出、投影及偏置。训练过的共享编码器保持不变。"""
-    if "hog26_prior" in clean or clean["cards"] != parent["cards"]:
-        raise ValueError("校准前权重或词表不匹配")
-    for name, layer in (("card.2", model.card[2]), ("other.0", model.other[0]), ("other.2", model.other[2])):
-        for key, param in layer.named_parameters():
-            param.copy_(clean["weights"][name + "." + key])
-    for param in heads.gate.parameters():
-        param.zero_()
-    heads.tactics = NeuralTactics().to(heads.gate.weight.device)
+def require_learned(state):
+    recipe = state.get("metrics", {}).get("train_recipe", {})
+    if any(key in source for source in (state, recipe) for key in ("hog26_prior", "hog26_prior_applied")):
+        raise ValueError("不能使用旧人工校准权重")
+    config = state.get("hog26_tactics")
+    if config != recipe.get("hog26_tactics"):
+        raise ValueError("局势头与训练记录不一致")
+    if config is not None:
+        if "native_wins" in config:
+            raise ValueError("不能继承旧人工策略蒸馏的动作头")
+        if config.get("recipe") != RECIPE or not ("direct_parent" in config or "champion" in config):
+            raise ValueError("不接受由搜索参数初始化的旧动作头")
+        tactics.verify(state, state["metrics"])
+
+
+def eligible_opponent(state):
+    """历史排名也要按权重复查，不能临时为冻结对手补一个未训练的门。"""
+    if not {"gate.weight", "gate.bias"}.issubset(state.get("rl_heads", {})):
+        return False
+    try:
+        require_learned(state)
+    except ValueError:
+        return False
+    return True
 
 
 def frozen(run, cards, tags, partitions, device):
-    from . import train, duel, reinforcement as rl
+    from . import duel, train
+    from . import reinforcement as rl
 
     train.verify_partitions(run, tags, partitions)
     train.verify_selection(run)
     state, sha = train.load_checkpoint(run, cards)
-    if sha != BASELINE:
-        raise ValueError("速猪对照权重与冻结基准不符")
+    require_learned(state)
+    if "rl_heads" not in state or not state["metrics"]["train_recipe"].get("hog26_only"):
+        raise ValueError("冻结对手必须是已训练出牌门的自训速猪专精模型")
     model = train.Policy.from_weights(state["weights"]).to(device).eval().requires_grad_(False)
     heads = rl.restore(state).to(device).eval().requires_grad_(False)
-    return duel.Entrant(model, heads, dict(role="baseline", sha256=sha, path=str(run.resolve())))
+    return duel.Entrant(model, heads, {"role": "baseline", "sha256": sha, "path": str(run.resolve())})
 
 
-def initialize(model, heads, parent, sha, clean_run, warm):
-    from . import train
-
-    if parent.get("hog26_tactics", {}).get("recipe") == RECIPE:
-        if clean_run or warm:
-            raise ValueError("纯神经策略续训不能再次清除或覆盖动作头")
-        return parent["hog26_tactics"]
-    if sha != BASELINE or not clean_run or not warm:
-        raise ValueError("首次迁移需要旧最强速猪、校准前权重和离线预训练文件")
-    clean, clean_sha = train.load_checkpoint(clean_run, parent["cards"])
-    if clean_sha != CLEAN:
-        raise ValueError("校准前权重摘要不符")
-    reset(model, heads, parent, clean)
-    weights = torch.load(warm, map_location="cpu", weights_only=True)
-    if (weights["parent"] != sha or weights["clean"] != clean_sha or weights["recipe"] != RECIPE
-            or weights["cards"] != parent["cards"] or not weights["examples"]):
-        raise ValueError("纯神经策略预训练来源不符")
-    sequence = weights.get("sequence", False)
-    heads.tactics = NeuralTactics(towers="finish" in weights, sequence=sequence).to(heads.gate.weight.device)
-    heads.tactics.freeze_scout()
-    heads.tactics.load_state_dict(weights["tactics"])
-    heads.gate.load_state_dict(weights["gate"])
-    if not all(torch.isfinite(p).all() for p in heads.parameters()):
-        raise ValueError("预训练参数非有限")
-    return dict(recipe=RECIPE, start=0., units=[], clean=clean_sha, baseline=sha,
-                warm_sha256=train.digest(warm), examples=weights["examples"], towers="finish" in weights, sequence=sequence)
+def initialize(heads, parent, sha, opponent_sha):
+    require_learned(parent)
+    config = {
+        "recipe": RECIPE, "start": 0., "units": [], "direct_parent": sha, "baseline": opponent_sha,
+        "towers": True, "sequence": True,
+    }
+    if "hog26_tactics" in parent:
+        heads.tactics.requires_grad_(True)
+        if "champion" in parent["hog26_tactics"]:
+            config["champion"] = parent["hog26_tactics"]["champion"]
+    else:
+        heads.tactics = NeuralTactics(towers=True, sequence=True, champion=True).to(heads.gate.weight)
+    return config

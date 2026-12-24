@@ -7,6 +7,7 @@ format is a separate migration boundary and is not defined here.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 import math
 from typing import TYPE_CHECKING
 
@@ -346,6 +347,8 @@ class UniversalObservationTensorizerV4:
         self._episode_id: str | None = None
         self._episode_start_tick: int | None = None
         self._last_tensorized_tick: int | None = None
+        self.reuse_readonly_tensors = False
+        self._candidate_template = self._tower_template = self._deck_template = None
         self._placement_tensor_cache: dict[int, tuple[object, Tensor]] = {}
         self._frame_tile_position_cache: dict[tuple[float, float], tuple[float, float]] = {}
         self._frame_base_card_id_cache: dict[int, int | None] = {}
@@ -359,6 +362,7 @@ class UniversalObservationTensorizerV4:
         return {index + 1: ability_id for index, ability_id in enumerate(self.ability_catalog.ability_ids)}
 
     def _clear_episode_state(self) -> None:
+        self._candidate_template = self._tower_template = self._deck_template = None
         self._opponent_revealed.clear()
         self._opponent_revealed_overflow = 0
         self._opponent_evolution_revealed.clear()
@@ -725,17 +729,25 @@ class UniversalObservationTensorizerV4:
                 self._opponent_evolution_revealed.add(base_card_id)
 
     def _card_sets(self, observation: ObservationV1) -> tuple[CardSetV4, CardSetV4, dict[int, int]]:
-        own_order = tuple(sorted(self.deck, key=lambda card_id: self._vocab_id(card_id, context="actor deck card")))
-        card_to_row = {card_id: row for row, card_id in enumerate(own_order)}
-        own_roles = [self.deck_roles[card_id] for card_id in own_order]
-        own = CardSetV4(
-            card_vocab_id=torch.tensor(
+        # 本局牌组和装备固定。手牌、形态、冷却与公开记牌仍逐拍计算。
+        if self.reuse_readonly_tensors and self._deck_template is not None:
+            own_order, card_to_row, vocab, roles, mask = self._deck_template
+        else:
+            own_order = tuple(sorted(self.deck, key=lambda card_id: self._vocab_id(card_id, context="actor deck card")))
+            card_to_row = {card_id: row for row, card_id in enumerate(own_order)}
+            vocab = torch.tensor(
                 [[self._vocab_id(card_id, context="actor deck card") for card_id in own_order]], dtype=torch.long
-            ),
+            )
+            roles = torch.tensor([[self.deck_roles[card_id] for card_id in own_order]], dtype=torch.bool)
+            mask = torch.ones(1, 8, dtype=torch.bool)
+            if self.reuse_readonly_tensors:
+                self._deck_template = own_order, card_to_row, vocab, roles, mask
+        own = CardSetV4(
+            card_vocab_id=vocab,
             runtime_form=torch.tensor(
                 [[self._own_card_runtime_form(observation, card_id) for card_id in own_order]], dtype=torch.long
             ),
-            role_bits=torch.tensor([own_roles], dtype=torch.bool),
+            role_bits=roles,
             runtime_features=torch.tensor(
                 [
                     [
@@ -745,7 +757,7 @@ class UniversalObservationTensorizerV4:
                 ],
                 dtype=torch.float32,
             ),
-            mask=torch.ones(1, 8, dtype=torch.bool),
+            mask=mask,
         )
 
         enemy = 1 - self.actor_owner
@@ -803,6 +815,15 @@ class UniversalObservationTensorizerV4:
         return own, opponent, card_to_row
 
     def _towers(self, observation: ObservationV1) -> tuple[TowerSetV4, dict[int, int]]:
+        if self.reuse_readonly_tensors:
+            # 仅复用模型可见的塔特征，原始观测与带拍号的来源仍由环境每拍核验。
+            key = tuple(
+                (t.entity_id, t.owner, t.tower_kind, t.position, t.tower_troop_id, t.hitpoints, t.max_hitpoints,
+                 t.shield, t.active, t.visible_target, t.status, t.attack_state, t.tower_troop_runtime)
+                for t in observation.towers
+            )
+            if self._tower_template is not None and self._tower_template[0] == key:
+                return self._tower_template[1]
         towers = sorted(
             observation.towers,
             key=lambda item: (
@@ -884,7 +905,7 @@ class UniversalObservationTensorizerV4:
         position_rows.extend([(0.0, 0.0)] * padding)
         extent_rows.extend([(0.0, 0.0, 0.0, 0.0)] * padding)
         mask_rows = [True] * len(towers) + [False] * padding
-        return TowerSetV4(
+        result = TowerSetV4(
             torch.tensor([type_rows], dtype=torch.long),
             torch.tensor([tower_troop_rows], dtype=torch.long),
             torch.tensor([owner_rows], dtype=torch.long),
@@ -893,6 +914,9 @@ class UniversalObservationTensorizerV4:
             torch.tensor([extent_rows], dtype=torch.float32),
             torch.tensor([mask_rows], dtype=torch.bool),
         ), index_by_entity
+        if self.reuse_readonly_tensors:
+            self._tower_template = key, result
+        return result
 
     def _group_priority(
         self, group: CausalGroupV4, entity_by_id: Mapping[int, EntityStateV1], ability_sources: set[int]
@@ -1809,6 +1833,17 @@ class UniversalObservationTensorizerV4:
         if len(candidate_rows) > self.config.max_action_candidates:
             raise ValueError("live legal candidate set exceeds V4 capacity")
 
+        effective_elixir = observation.action_mask.reasons.get("effective_elixir")
+        if effective_elixir is None or not math.isfinite(float(effective_elixir)):
+            raise ValueError("action mask lacks exact effective elixir")
+        elixir = torch.tensor([float(effective_elixir)])
+        # 先逐拍核验卡牌与技能，再比较全部候选字段。落点张量由本视角持有，按对象身份比较。
+        # 圣水不参与复用，返回新记录以免覆盖已提交的上一拍。
+        if self.reuse_readonly_tensors:
+            key = tuple(tuple(id(v) if isinstance(v, Tensor) else v for v in row.values()) for row in candidate_rows)
+            if self._candidate_template is not None and self._candidate_template[0] == key:
+                return replace(self._candidate_template[1], elixir=elixir), len(candidate_rows)
+
         count = self.config.max_action_candidates
         arena = _NumpyTensorArena(
             float_count=count * (self.config.candidate_runtime_feature_dim + 5),
@@ -1863,16 +1898,11 @@ class UniversalObservationTensorizerV4:
             runtime = arrays["runtime_features"][0, row]
             runtime[0] = float(values["cost"]) / 10.0
             runtime[1] = float(placement_array.mean()) if int(values["target_mode"]) == TARGET_GRID else 1.0
-        effective_elixir = observation.action_mask.reasons.get("effective_elixir")
-        if effective_elixir is None or not math.isfinite(float(effective_elixir)):
-            raise ValueError("action mask lacks exact effective elixir")
-        return (
-            ActionCandidatesV4(
-                elixir=torch.tensor([float(effective_elixir)]),
-                **{name: torch.from_numpy(array) for name, array in arrays.items()},
-            ),
-            len(candidate_rows),
-        )
+        result = ActionCandidatesV4(elixir=elixir, **{name: torch.from_numpy(array) for name, array in arrays.items()})
+        if self.reuse_readonly_tensors:
+            # 保留引用，防止落点缓存淘汰后对象地址被重用。
+            self._candidate_template = key, result, tuple(row["placement"] for row in candidate_rows)
+        return result, len(candidate_rows)
 
     def _relations(
         self,

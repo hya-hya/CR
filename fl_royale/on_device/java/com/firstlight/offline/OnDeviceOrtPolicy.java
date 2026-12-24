@@ -40,10 +40,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * APK-internal policy runner for the fixed 93-input/8-output Firstlight V4 ABI.
  *
- * <p>All model loading and inference happen on one private AI worker. The same
- * worker can own {@link LoopbackProbeSession}: construct and use that session
- * only inside {@link #submitOnWorker(Callable)} tasks. Do not call Future.get()
- * from inside this worker, as that would deadlock the serial queue.</p>
+ * <p>All model loading and inference happen on one private AI worker.
+ * Waiting for another queued task from this worker would deadlock the serial queue.</p>
  *
  * <p>The caller owns battle generation/tick validation and the FAIR observation
  * tensorizer. This class accepts already encoded tensors in schema order and

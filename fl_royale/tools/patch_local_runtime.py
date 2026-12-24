@@ -49,7 +49,9 @@ game=args.decoded/"smali/com/supercell/clashroyale/GameApp.smali"
 text=game.read_text()
 anchor="    invoke-static {p0}, Lcom/firstlight/offline/GameOrtBootstrap;->start(Landroid/content/Context;)V"
 if text.count(anchor)!=1: raise ValueError("ORT startup anchor changed")
-text=text.replace(anchor,anchor+"\n\n    invoke-static {p0}, Lcom/firstlight/offline/LocalBattleRuntime;->start(Landroid/content/Context;)V")
+catalog=json.loads((args.decoded/"assets/firstlight/ai_catalog.json").read_text())
+hog_only=all(row["id"]=="hog26_tactics" for row in catalog["models"])
+text=text.replace(anchor,("" if hog_only else anchor)+"\n\n    invoke-static {p0}, Lcom/firstlight/offline/LocalBattleRuntime;->start(Landroid/content/Context;)V")
 game.write_text(text,encoding="utf-8")
 activity=args.decoded/"smali/com/supercell/titan/GameApp.smali"
 text=activity.read_text(encoding="utf-8")
@@ -73,7 +75,7 @@ ort_decl=(
     '        <package android:name="com.firstlight.ortservice"/>\n'
     '    </queries>\n'
 )
-if 'com.firstlight.ortservice.INFER' not in text:
+if not hog_only and 'com.firstlight.ortservice.INFER' not in text:
     text,qcount=re.subn(r'(\s*<application\b)',"\n"+ort_decl+r'\1',text,count=1)
     if qcount!=1: raise ValueError("Application tag anchor changed")
 text,count=re.subn(r'(<application\b[^>]*\bandroid:label=)"[^"]*"',r'\1"Firstlight Offline AI"',text)

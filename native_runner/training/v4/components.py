@@ -582,6 +582,15 @@ def spatial_pair_features(position: Tensor, extent: Tensor, spatial_mask: Tensor
     return result.mul_(both.unsqueeze(-1))
 
 
+def _relation_indices(edges: RelationEdgesV4, token_count: int) -> tuple[Tensor, Tensor]:
+    """冻结教师各层共用本批的有效边下标。保留布尔索引的行序和重复边。"""
+    rows = edges.mask.reshape(-1).nonzero().flatten()
+    batch = torch.arange(edges.mask.shape[0], device=edges.mask.device)[:, None]
+    # 额外的状态令牌占用第零行和第零列。
+    addresses = batch * token_count * token_count + (edges.source + 1) * token_count + (edges.target + 1)
+    return rows, addresses.reshape(-1).index_select(0, rows)
+
+
 class SparseRelationAttentionBlock(nn.Module):
     """Pre-norm attention with additive multi-relation and spatial bias."""
 
@@ -597,16 +606,21 @@ class SparseRelationAttentionBlock(nn.Module):
         self.norm2 = nn.LayerNorm(config.token_dim)
         self.ffn = mlp(config.token_dim, config.transformer_ffn_dim, config.token_dim)
 
-    def _sparse_bias(self, edges: RelationEdgesV4, *, token_count: int, dtype: torch.dtype) -> Tensor:
+    def _sparse_bias(self, edges: RelationEdgesV4, *, token_count: int, dtype: torch.dtype,
+                     indices: tuple[Tensor, Tensor] | None = None) -> Tensor:
         batch, edge_count = edges.mask.shape
         values = self.relation_bias(edges.relation_type).to(dtype)
+        flat = torch.zeros(batch * token_count * token_count, self.heads, device=values.device, dtype=dtype)
+        if indices is not None:
+            rows, addresses = indices
+            flat.index_add_(0, addresses, values.reshape(-1, self.heads).index_select(0, rows))
+            return flat.view(batch, token_count, token_count, self.heads).permute(0, 3, 1, 2)
         batch_index = torch.arange(batch, device=edges.mask.device)[:, None]
         # The learned STATE token occupies row zero, so external token addresses
         # are shifted by one only inside this neural attention implementation.
         source = edges.source + 1
         target = edges.target + 1
         flat_index = batch_index * token_count * token_count + source * token_count + target
-        flat = torch.zeros(batch * token_count * token_count, self.heads, device=values.device, dtype=dtype)
         if edge_count:
             if values.is_cuda and torch.cuda.is_current_stream_capturing():
                 # Boolean advanced indexing emits a data-dependent ``nonzero``
@@ -623,7 +637,8 @@ class SparseRelationAttentionBlock(nn.Module):
                 flat.index_add_(0, flat_index[edges.mask], values[edges.mask])
         return flat.view(batch, token_count, token_count, self.heads).permute(0, 3, 1, 2)
 
-    def forward(self, tokens: Tensor, token_mask: Tensor, edges: RelationEdgesV4, pair_features: Tensor) -> Tensor:
+    def forward(self, tokens: Tensor, token_mask: Tensor, edges: RelationEdgesV4, pair_features: Tensor,
+                indices: tuple[Tensor, Tensor] | None = None) -> Tensor:
         batch, count, width = tokens.shape
         normalized = self.norm1(tokens)
         query, key, value = self.qkv(normalized).chunk(3, dim=-1)
@@ -635,7 +650,7 @@ class SparseRelationAttentionBlock(nn.Module):
         key = split_heads(key)
         value = split_heads(value)
         scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        scores = scores + self._sparse_bias(edges, token_count=count, dtype=scores.dtype)
+        scores = scores + self._sparse_bias(edges, token_count=count, dtype=scores.dtype, indices=indices)
         scores = scores + self.spatial_bias(pair_features).permute(0, 3, 1, 2)
         scores = scores.masked_fill(~token_mask[:, None, None, :], torch.finfo(scores.dtype).min)
         weights = torch.softmax(scores, dim=-1)
@@ -647,6 +662,8 @@ class SparseRelationAttentionBlock(nn.Module):
 
 
 class RelationTransformerV4(nn.Module):
+    share_edge_indices = False
+
     def __init__(self, config: ModelConfigV4) -> None:
         super().__init__()
         self.config = config
@@ -671,8 +688,14 @@ class RelationTransformerV4(nn.Module):
             torch.cat((zero_spatial, inputs.spatial_mask), dim=1),
             self.config,
         )
-        for block in self.blocks:
-            tokens = block(tokens, token_mask, edges, pair)
+        if (self.share_edge_indices and not self.training and edges.mask.shape[1]
+                and not (edges.mask.is_cuda and torch.cuda.is_current_stream_capturing())):
+            indices = _relation_indices(edges, tokens.shape[1])
+            for block in self.blocks:
+                tokens = block(tokens, token_mask, edges, pair, indices)
+        else:
+            for block in self.blocks:
+                tokens = block(tokens, token_mask, edges, pair)
         tokens = self.output_norm(tokens)
         own_start = 1 + inputs.own_start
         group_start = 1 + inputs.group_start

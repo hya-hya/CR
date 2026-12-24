@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 
-from fl_royale.models import REPLAY_IDS, Catalog, add_model_arguments, digest, local_catalog
+from fl_royale.models import Catalog, add_model_arguments, digest, local_catalog
 
 BUILD = ROOT / "build"
 ASSETS = BUILD / "android-assets/firstlight"
@@ -43,6 +43,8 @@ def write_json(path, value):
 def java_catalog(default, entries):
     cases = []
     for item in entries:
+        if item["id"] == "hog26_tactics":
+            continue
         cases.append(f'            case "{item["id"]}": return new OnDeviceOrtPolicy.ModelSpec('
                      f'"{item["asset"]}", "{item["sha256"]}", "{item["schema_asset"]}", '
                      f'"{item["binding_asset"]}", {item["state_width"]});')
@@ -79,7 +81,7 @@ def export_replay(model, directory):
     if path is None or digest(path) != model.replay_sha256:
         raise ValueError("回放模型摘要不匹配")
     state = torch.load(path, map_location="cpu", weights_only=True)
-    write_mobile_weights(state, directory / "replay.npz", tactics=model.id == "hog26_tactics")
+    write_mobile_weights(state, directory / "replay.npz", tactics=True)
     return model.replay_sha256
 
 
@@ -105,6 +107,14 @@ def prepare(catalog: Catalog, *, force=False):
         for model in catalog.models:
             directory = stage / "models" / model.id
             directory.mkdir(parents=True)
+            if model.id == "hog26_tactics":
+                sha = export_replay(model, directory)
+                asset = directory / "replay.npz"
+                entries.append(dict(id=model.id, checkpoint_sha256=sha, replay_checkpoint_sha256=sha,
+                                    asset=f"firstlight/models/{model.id}/replay.npz", sha256=digest(asset),
+                                    bytes=asset.stat().st_size, files={"replay.npz": digest(asset)},
+                                    source_identity=fingerprint))
+                continue
             old = prior.get(model.id, {})
             if reusable(old, model, fingerprint):
                 for name in FILES:
@@ -116,19 +126,20 @@ def prepare(catalog: Catalog, *, force=False):
             prefix = f"firstlight/models/{model.id}"
             result.update(source_identity=fingerprint, asset=f"{prefix}/policy.onnx", schema_asset=f"{prefix}/schema.json",
                           binding_asset=f"{prefix}/binding.json", files={name: digest(directory / name) for name in FILES})
-            if model.id in REPLAY_IDS:
-                result["replay_checkpoint_sha256"] = export_replay(model, directory)
-                result["files"]["replay.npz"] = digest(directory / "replay.npz")
             entries.append(result)
             print(f'{model.id} · 训练步 {result["update_step"]} · 循环宽度 {result["state_width"]} · {result["sha256"]}')
         public = catalog.public()
         for item, row in zip(public["models"], entries, strict=True):
             if "replay_checkpoint_sha256" in row:
                 item.update(replay_sha256=row["replay_checkpoint_sha256"], replay_asset_sha256=row["files"]["replay.npz"])
-            item.update(step=row["update_step"], sha256=row["checkpoint_sha256"])
+            item.update(sha256=row["checkpoint_sha256"])
+            if "update_step" in row:
+                item["step"] = row["update_step"]
         write_json(stage / "ai_catalog.json", public)
         report = {"schema": "fl-royale.local-ort.v2", "input_count": 93, "output_count": 8,
                   "default": catalog.default, "models": entries}
+        if all(row["id"] == "hog26_tactics" for row in entries):
+            report.update(input_count=0, output_count=0)
         write_json(Path(temp) / manifest.name, report)
         (Path(temp) / JAVA.name).write_text(java_catalog(catalog.default, entries), encoding="utf-8")
         ASSETS.parent.mkdir(parents=True, exist_ok=True)

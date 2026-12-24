@@ -530,8 +530,8 @@ class DeterministicPublicTracker:
         candidates = [
             event
             for event in observation.events
-            if _event_identity(event) not in self._seen_events
-            and event.tick >= self.tick
+            if event.tick >= self.tick
+            and _event_identity(event) not in self._seen_events
             and event.tick <= observation.tick
             and event.owner in (0, 1)
             and self._event_visible_to_observer(event, observation.owner)

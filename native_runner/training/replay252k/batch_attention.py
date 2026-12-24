@@ -6,7 +6,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _append_attention(qkv, storage, positions, output, B: tl.constexpr, T: tl.constexpr, N: tl.constexpr):
+def _append_attention(qkv, storage, positions, output, lanes, B: tl.constexpr, T: tl.constexpr, N: tl.constexpr):
     idx = tl.program_id(0)
     lane = idx // 3
     head = idx % 3
@@ -19,7 +19,8 @@ def _append_attention(qkv, storage, positions, output, B: tl.constexpr, T: tl.co
     query1 = tl.load(qkv + base + 576)
     key1 = tl.load(qkv + base + 576 + 192)
     value1 = tl.load(qkv + base + 576 + 384)
-    block = idx * T * 64
+    slot = lane if lanes is None else tl.load(lanes + lane).to(tl.int32)
+    block = (slot * 3 + head) * T * 64
     stride: tl.constexpr = B * 3 * T * 64
     dest = block + start * 64 + d
     tl.store(storage + dest, key0)
@@ -64,12 +65,18 @@ def _append_attention(qkv, storage, positions, output, B: tl.constexpr, T: tl.co
     tl.store(output + out + 192, acc1 / sum1)
 
 
-def attend(qkv, storage, start):
+def attend(qkv, storage, start, lanes=None):
     b = qkv.shape[0]
-    if (qkv.shape != (b, 2, 576) or storage.shape != (2, b, 3, 289, 64) or start.shape != (b,)
+    width = storage.size(1)
+    if lanes is None and b != width:
+        raise ValueError("完整前向的视角数与缓存不符")
+    if lanes is not None and (lanes.shape != (b,) or lanes.dtype != torch.long or
+                              lanes.device != qkv.device or not lanes.is_contiguous()):
+        raise ValueError("增量视角索引不符")
+    if (qkv.shape != (b, 2, 576) or storage.shape != (2, width, 3, 289, 64) or start.shape != (b,)
             or qkv.dtype != torch.float32 or storage.dtype != torch.float32 or start.dtype != torch.long
             or not all(x.is_contiguous() and x.device == qkv.device for x in (qkv, storage, start))):
         raise ValueError("增量注意力的缓存或输入形状不符")
     out = torch.empty((b, 2, 192), device=qkv.device, dtype=qkv.dtype)
-    _append_attention[(b * 3,)](qkv, storage, start, out, b, storage.size(3), 32, num_warps=4)
+    _append_attention[(b * 3,)](qkv, storage, start, out, lanes, width, storage.size(3), 32, num_warps=4)
     return out

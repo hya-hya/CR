@@ -41,7 +41,7 @@ public final class AiDeckSettings {
         return edit.commit();
     }
     private static String summary(String value) {
-        if(value.isEmpty()) return "卡组未完成，需要八张不同的卡牌";
+        if(value.isEmpty()) return "Add eight different cards to complete the deck";
         try {
             JSONObject deck=new JSONObject(value);
             JSONArray names=deck.getJSONArray("names"), forms=deck.getJSONArray("active");
@@ -49,19 +49,19 @@ public final class AiDeckSettings {
             for(int i=0;i<names.length();i++) {
                 if(i>0) text.append(i%2==0?"\n":" · ");
                 text.append(names.getString(i));
-                if(forms.getInt(i)==1) text.append("〔觉醒〕");
-                if(forms.getInt(i)==2) text.append("〔英雄〕");
+                if(forms.getInt(i)==1) text.append(" [Evolution]");
+                if(forms.getInt(i)==2) text.append(" [Hero]");
             }
             int tower=deck.optInt("tower",159000000);
-            text.append("\n塔楼部队：").append(tower==159000001?"加农炮手":tower==159000002?"飞刀女爵":
-                tower==159000004?"皇家厨师":"公主塔");
+            text.append("\nTower Troop: ").append(tower==159000001?"Cannoneer":tower==159000002?"Dagger Duchess":
+                tower==159000004?"Royal Chef":"Tower Princess");
             return text.toString();
-        } catch(Exception invalid) { return "卡组不可用，请重新保存"; }
+        } catch(Exception invalid) { return "Deck unavailable. Save it again."; }
     }
     static String status(Context context,AiOpponentPicker.Choice choice) {
-        if(fixed(choice.id)) return "固定速猪 · 公主塔";
-        if(!savedDeck(context,choice.id).isEmpty()) return "独立卡组";
-        return choice.deck.equals("hog26") ? "默认速猪" : "跟随玩家";
+        if(fixed(choice.id)) return "Two Evolutions · Hero · Tower Princess";
+        if(!savedDeck(context,choice.id).isEmpty()) return "Custom Deck";
+        return choice.deck.equals("hog26") ? "Default Hog Cycle" : "Mirror Player";
     }
     static void show(Activity activity,AiOpponentPicker.Catalog catalog,Runnable onChanged) {
         if(catalog.choices.size()==1) {
@@ -74,13 +74,13 @@ public final class AiDeckSettings {
             labels[i]=choice.label+" · "+status(activity,choice);
         }
         new AlertDialog.Builder(activity,android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setTitle("配置 AI 卡组")
+            .setTitle("Configure AI Deck")
             .setItems(labels,(dialog,index) -> edit(activity,catalog.choices.get(index),onChanged))
-            .setNegativeButton("关闭",null).show();
+            .setNegativeButton("Close",null).show();
     }
     private static void edit(Activity activity,AiOpponentPicker.Choice choice,Runnable onChanged) {
         if(fixed(choice.id)) {
-            Toast.makeText(activity,"速猪专精固定使用普通形态 2.6 速猪与公主塔",Toast.LENGTH_SHORT).show();
+            Toast.makeText(activity,choice.description,Toast.LENGTH_SHORT).show();
             return;
         }
         final String current=playerDeck;
@@ -92,26 +92,26 @@ public final class AiDeckSettings {
         }
         final String equipment=validated;
         String saved=savedDeck(activity,choice.id);
-        String fallback=choice.deck.equals("hog26")?"默认 2.6 猪卡组":"默认跟随玩家卡组";
-        String message="AI 当前使用：\n"+(saved.isEmpty()?fallback:summary(saved))+
-            "\n\n当前玩家卡组：\n"+summary(current)+
-            "\n\n在 Collection → Decks 编辑卡组，然后在这里保存给 AI。保存后可切回玩家卡组，AI 的八卡、形态和塔楼部队会独立保留。";
+        String fallback=choice.deck.equals("hog26")?"Default 2.6 Hog Cycle deck":"Mirror the player’s deck";
+        String message="Current AI deck:\n"+(saved.isEmpty()?fallback:summary(saved))+
+            "\n\nCurrent player deck:\n"+summary(current)+
+            "\n\nEdit a deck in Collection → Decks, then come back here to save it for the AI. The AI keeps its own cards, forms, and Tower Troop when you switch your deck.";
         AlertDialog dialog=new AlertDialog.Builder(activity,android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setTitle(choice.label+" · AI 卡组").setMessage(message)
-            .setPositiveButton("保存当前卡组给 AI",(ignored,which) -> {
+            .setTitle(choice.label+" · AI Deck").setMessage(message)
+            .setPositiveButton("Save Current Deck for AI",(ignored,which) -> {
                 if(equipment==null || !current.equals(playerDeck)) {
-                    Toast.makeText(activity,"卡组已变化，请重新确认",Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity,"The deck changed. Review it and try again.",Toast.LENGTH_SHORT).show();
                     return;
                 }
                 boolean ok=activity.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString(choice.id,equipment).commit();
                 if(ok) onChanged.run();
-                Toast.makeText(activity,ok?"AI 卡组已独立保存":"保存失败，请重试",Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity,ok?"AI deck saved separately":"Could not save. Try again.",Toast.LENGTH_SHORT).show();
             })
-            .setNeutralButton("恢复默认",(ignored,which) -> {
+            .setNeutralButton("Restore Default",(ignored,which) -> {
                 boolean ok=activity.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().remove(choice.id).commit();
                 if(ok) onChanged.run();
-                Toast.makeText(activity,ok?"已恢复默认卡组":"保存失败，请重试",Toast.LENGTH_SHORT).show();
-            }).setNegativeButton("取消",null).create();
+                Toast.makeText(activity,ok?"Default deck restored":"Could not save. Try again.",Toast.LENGTH_SHORT).show();
+            }).setNegativeButton("Cancel",null).create();
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(equipment!=null);
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(!saved.isEmpty());

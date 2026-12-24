@@ -51,8 +51,7 @@ public final class GameOrtBootstrap {
 
     /** 后台载入本机清单中的默认模型（推迟到主线程 Looper 空闲后，避免与原生 createGameMain 竞争）。 */
     public static synchronized void start(Context context) {
-        // 训练进程由宿主控制双方，不能占用人机版的策略服务。
-        if ("com.firstlight.ppo".equals(context.getPackageName())) return;
+        if (AiDeckSettings.fixed(PolicyModelCatalog.DEFAULT_ID)) return;
         if (policy != null || pendingSwitch != null) return;
         final Context appContext = context.getApplicationContext();
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {

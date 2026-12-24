@@ -11,6 +11,7 @@ external_unavailable）。
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Mapping
 
 from .native_types import NATIVE_OBJECT_ID_ENTITY_KEY_TAG
@@ -187,6 +188,36 @@ def _resolve_data_gid(o: Mapping) -> int | None:
     return None
 
 
+@lru_cache(maxsize=8192)
+def _object(slot, identity, object_index, secondary_index, card, data_id, shield, max_shield, target, validated, troop):
+    # 只复用所有字段相等的冻结对象。引用目标已解析为本拍的实体键。
+    return RichObjectTelemetry(
+        slot=slot,
+        native_object_id=identity[2],
+        entity_key=identity,
+        owner=identity[0],
+        object_index=object_index,
+        secondary_index=secondary_index,
+        card_id=card,
+        data_global_id=data_id,
+        shield_current=shield,
+        shield_maximum=max_shield,
+        target_entity_key=target,
+        target_entity_validated=validated,
+        attack_sequence_stage=None,
+        active_effects=None,
+        invisible_count=None,
+        visibility_state=None,
+        projectile=None,
+        entity_resource_runtime=None,
+        periodic_attack_modifier_runtime=None,
+        capture_runtime=None,
+        threshold_relocation_runtime=None,
+        phase_runtime=None,
+        tower_troop_runtime=troop,
+    )
+
+
 def synth_rich_snapshot(raw: Mapping, gen: int) -> RichTelemetrySnapshot:
     """采集帧 raw 帧 → RichTelemetrySnapshot（rich-only 字段置 None）。
 
@@ -201,19 +232,18 @@ def synth_rich_snapshot(raw: Mapping, gen: int) -> RichTelemetrySnapshot:
     # 坐标精确匹配推断目标：引擎索敌时整值复制目标坐标，航点不复制
     pos_of: dict[tuple[int, int], tuple] = {}
     nid2ek: dict[int, tuple] = {}
-    for o in (raw.get("objects") or []):
+    rows = raw.get("objects") or ()
+    special_tower = False
+    for o in rows:
         if o.get("null"):
             continue
         ek_pre = (int(o.get("owner") or 0), NATIVE_OBJECT_ID_ENTITY_KEY_TAG,
                   int(o.get("nativeObjectId") or 0))
         pos_of[(int(o.get("x") or 0), int(o.get("y") or 0))] = ek_pre
         nid2ek[ek_pre[2]] = ek_pre
-    # 特殊塔兵种在场（实读 gid 命中）→ 顶层 envelope 必须存在
-    _special_tower = any(
-        isinstance(o.get("dataGlobalId"), int)
-        and int(o["dataGlobalId"]) in _SPECIAL_TOWER_GIDS
-        for o in (raw.get("objects") or []) if not o.get("null"))
-    for o in (raw.get("objects") or []):
+        gid = o.get("dataGlobalId")
+        special_tower |= isinstance(gid, int) and gid in _SPECIAL_TOWER_GIDS
+    for o in rows:
         if o.get("null"):
             objects.append(None)
             continue
@@ -276,31 +306,13 @@ def synth_rich_snapshot(raw: Mapping, gen: int) -> RichTelemetrySnapshot:
                 throw_delay_remaining_ms=None,
                 target_native_object_id=None,
             )
-        item = RichObjectTelemetry(
-            slot=int(o.get("slot") or len(objects)),
-            native_object_id=nid,
-            entity_key=ek,
-            owner=owner,
-            object_index=int(o.get("objectIndex") or 0),
-            secondary_index=int(o.get("secondaryIndex") or 0),
-            card_id=card,
-            data_global_id=_dg,
+        item = _object(
+            int(o.get("slot") or len(objects)), ek,
+            int(o.get("objectIndex") or 0), int(o.get("secondaryIndex") or 0), card, _dg,
             # 采集帧 直读 comp[2]+0x28/+0x2c（探针同位），无盾时缺省
-            shield_current=(int(o["shield"]) if o.get("shield") is not None else None),
-            shield_maximum=(int(o["maxShield"]) if o.get("maxShield") is not None else None),
-            target_entity_key=tkey,
-            target_entity_validated=tval,
-            attack_sequence_stage=None,
-            active_effects=None,
-            invisible_count=None,
-            visibility_state=None,
-            projectile=None,
-            entity_resource_runtime=None,
-            periodic_attack_modifier_runtime=None,
-            capture_runtime=None,
-            threshold_relocation_runtime=None,
-            phase_runtime=None,
-            tower_troop_runtime=_ttr,
+            int(o["shield"]) if o.get("shield") is not None else None,
+            int(o["maxShield"]) if o.get("maxShield") is not None else None,
+            tkey, tval, _ttr,
         )
         objects.append(item)
         by_key[ek] = item
@@ -356,7 +368,7 @@ def synth_rich_snapshot(raw: Mapping, gen: int) -> RichTelemetrySnapshot:
             hook_set_installed=False,
             rejected_count=0,
             complete=True,
-        ) if (_special_tower or any(
+        ) if (special_tower or any(
             it is not None and it.tower_troop_runtime is not None
             for it in objects))
          else None),

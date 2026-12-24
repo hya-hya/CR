@@ -4,25 +4,30 @@
 
 namespace fl16_batch {
 
-constexpr int kCapacity = 32;
+constexpr int kCapacity = kTrainingCapacity;
+constexpr int kWorkers = 32;
 
 // 用一次选牌构造同时服务手牌、轮转和全牌组。相同窗口内没有任何一步引擎推进。
-bool capture_player(void *world, const NativeVectorView &objects, int owner, Player &p) {
+bool capture_player(void *world, const NativeVectorView &objects, int owner, Player &p, Skill *skill, Readable readable) {
   PlayerStateView ps;
-  if (!read_player_state(world, owner, &ps) || ps.hand.count > 4 || ps.cycle.count > 8 ||
-      ps.deck_slots.count != 8 || (ps.hand.count && !process_range_is_readable(ps.hand.data, 4 * ps.hand.count)) ||
-      (ps.cycle.count && !process_range_is_readable(ps.cycle.data, 4 * ps.cycle.count))) return false;
+  if (!read_player_state(world, owner, &ps, readable) || ps.hand.count > 4 || ps.cycle.count > 8 ||
+      ps.deck_slots.count != 8 || (ps.hand.count && !readable(ps.hand.data, 4 * ps.hand.count)) ||
+      (ps.cycle.count && !readable(ps.cycle.data, 4 * ps.cycle.count))) return false;
   char abilities[4096];
   std::size_t used = 0;
   JsonWriter writer(abilities, sizeof(abilities), used);
-  if (!training_abilities(writer, ps, owner, objects) || std::strcmp(abilities, "[]") != 0) return false;
+  if (!training_abilities(writer, ps, owner, objects, skill, readable)) {
+    if (!skill) return false;
+    *skill = {};
+    skill->slot = -1;
+  } else if (!skill && std::strcmp(abilities, "[]") != 0) return false;
   p.high = ps.account_id_high;
   p.low = ps.account_id_low;
   p.elixir = ps.elixir_raw;
   for (int i = 0; i < 8; ++i) {
     CardStateView card;
-    if (!read_card_state(ps, i, true, &card) || card.command_card_id != card.card_id ||
-        (card.card_parameter & 15) != 0) return false;
+    if (!read_card_state(ps, i, true, &card, readable) || card.command_card_id != card.card_id ||
+        (card.card_parameter & 15) > (skill ? 2u : 0u)) return false;
     p.deck[i] = {card.card_id, card.command_card_id, card.card_parameter, read_field<int>(card.battle_deck_slot, 0x18)};
   }
   for (int i = 0; i < 4; ++i) {
@@ -39,17 +44,18 @@ bool capture_player(void *world, const NativeVectorView &objects, int owner, Pla
   return true;
 }
 
-bool capture_frame(void *manager, void *world, std::string &buffer, Packet &packet, DeltaFrame *delta, int *affordable = nullptr) {
+bool capture_frame(void *manager, void *world, std::string &buffer, Packet &packet, DeltaFrame &delta, Readable readable, SkillDelta *fields) {
   Frame frame{};
+  Controllers controllers{};
   NativeVectorView objects;
-  if (!process_range_is_readable(world, 0x1f0)) return false;
+  if (!readable(world, 0x1f0)) return false;
   void *p0 = read_field<void *>(world, 0xe0);
-  if (!process_range_is_readable(p0, 0x18) || !read_field<void *>(world, 0xe8)) return false;
+  if (!readable(p0, 0x18) || !read_field<void *>(world, 0xe8)) return false;
   void *om = read_field<void *>(p0, 0x10);
   void *queue = read_field<void *>(manager, 0x38);
-  if (!read_native_vector(om, 8, 100000, &objects) || objects.count <= 0 || objects.count > kMaxObservedObjects ||
-      !process_range_is_readable(objects.data, sizeof(void *) * objects.count) ||
-      !process_range_is_readable(queue, 0x18)) return false;
+  if (!read_native_vector(om, 8, 100000, &objects, readable) || objects.count <= 0 || objects.count > kMaxObservedObjects ||
+      !readable(objects.data, sizeof(void *) * objects.count) ||
+      !readable(queue, 0x18)) return false;
   frame.tick = g_gs_tick(manager);
   frame.ended = read_field<std::uint8_t>(world, 0x1e0) != 0;
   frame.result = read_field<int>(world, 0x1b8);
@@ -57,13 +63,10 @@ bool capture_frame(void *manager, void *world, std::string &buffer, Packet &pack
   frame.count = objects.count;
   for (int owner = 0; owner < 2; ++owner) {
     auto &p = frame.players[owner];
-    if (!capture_player(world, objects, owner, p)) return false;
-    if (affordable) {
-      for (int slot : p.hand)
-        if (slot >= 0 && int(p.deck[slot].parameter >> 28) * 10000 <= p.elixir) *affordable |= 1 << owner;
-    }
+    if (!capture_player(world, objects, owner, p, fields ? &controllers.side[owner] : nullptr, readable)) return false;
   }
   // 与 read_battle_result 相同的塔位和存活判定，复用本帧实体的实读血量。
+  if (fields) fields->controllers.encode(controllers, buffer, buffer.size(), 0);
   const auto start = buffer.size();
   buffer.resize(start + sizeof(Frame) + objects.count * sizeof(Object));
   auto *dest = buffer.data() + start;
@@ -72,12 +75,12 @@ bool capture_frame(void *manager, void *world, std::string &buffer, Packet &pack
   for (int i = 0; i < objects.count; ++i) {
     Object row{};
     void *obj = static_cast<void **>(objects.data)[i];
-    if (obj && !process_range_is_readable(obj, 0xb0)) return false;
+    if (obj && !readable(obj, 0xb0)) return false;
     if (obj && (row.id = read_field<std::uint32_t>(obj, 8))) {
       row.owner = read_field<int>(obj, 0x78);
       row.card = read_field<int>(obj, 0xac);
       void *data = read_field<void *>(obj, 0x48);
-      if (process_range_is_readable(data, 0x44)) row.gid = read_field<std::uint32_t>(data, 0x40);
+      if (readable(data, 0x44)) row.gid = read_field<std::uint32_t>(data, 0x40);
       row.x = read_field<int>(obj, 0x7c);
       row.y = read_field<int>(obj, 0x80);
       row.tx = read_field<int>(obj, 0x84);
@@ -85,7 +88,7 @@ bool capture_frame(void *manager, void *world, std::string &buffer, Packet &pack
       row.index = read_field<int>(obj, 0x94);
       row.secondary = read_field<int>(obj, 0x98);
       bool shield = false;
-      if (!read_hitpoints_and_shield(obj, &row.hp, &row.max_hp, &shield, &row.shield, &row.max_shield)) {
+      if (!read_hitpoints_and_shield(obj, &row.hp, &row.max_hp, &shield, &row.shield, &row.max_shield, readable)) {
         row.max_hp = -1;
       }
       if (!shield) row.max_shield = -1;
@@ -107,17 +110,30 @@ bool capture_frame(void *manager, void *world, std::string &buffer, Packet &pack
   for (int o = 0; o < 2; ++o)
     frame.crowns[1 - o] = alive[o][0] ? (!alive[o][1] + !alive[o][2]) : 3;
   std::memcpy(dest, &frame, sizeof(frame));
-  if (delta) delta->encode(buffer, start);
+  delta.encode(buffer, start);
   ++packet.frames;
   return true;
 }
 
+#if defined(FL_BATCH_PROFILE)
+inline std::int64_t thread_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+#endif
+
 struct Slot {
   void *manager = nullptr;
   Packet binding{};
+#ifdef FL_FULL_OBSERVATIONS
+  std::string_view request;
+  int last_entities = 0;
+#endif
+  SkillDelta changes{};
+  SkillDelta *fields = nullptr;
   DeltaFrame previous;
-  DeltaFrame *delta = nullptr;
-  int tick = 0, steps = 0, mask = 0, interval = 0, wake = 0;
+  int tick = 0, steps = 0, mask = 0;
   bool ended = false;
   LocalCommand commands[2];
   std::string output;
@@ -128,8 +144,8 @@ struct Slot {
     int now;
     if (!training_number(args, gen) || gen != binding.generation ||
         !training_number(args, now) || now != tick || !training_number(args, steps) ||
-        steps < 0 || steps > 7200 - now || !training_number(args, mask) || mask < 0 || mask > 3 ||
-        (ended && steps) || (!steps && mask) || (now >= 6000 && mask)) return false;
+        steps != (ended ? 0 : 1) || steps > 7200 - now || !training_number(args, mask) || mask < 0 || mask > 3 ||
+        (!steps && mask) || (now >= 6000 && mask)) return false;
     for (int o = 0; o < 2; ++o) {
       if (!(mask & (1 << o))) continue;
       auto &cmd = commands[o];
@@ -138,17 +154,30 @@ struct Slot {
       cmd.due = now + 1;
       if (!training_number(args, cmd.hand) || !training_number(args, cmd.expected_card) ||
           !training_number(args, cmd.x) || !training_number(args, cmd.y) ||
-          cmd.hand < 0 || cmd.hand >= 4 || cmd.expected_card <= 0 ||
-          cmd.x < 0 || cmd.x >= 18000 || cmd.y < 0 || cmd.y >= 32000) return false;
+          cmd.hand < -1 || cmd.hand >= 4) return false;
+      cmd.ability = cmd.hand == -1;
+      if (cmd.ability) {
+        if (!fields || cmd.expected_card <= 0 || cmd.x || cmd.y) return false;
+        cmd.object_index = -2;
+        cmd.secondary_index = cmd.expected_card;
+      } else if (cmd.expected_card <= 0 || cmd.x < 0 || cmd.x >= 18000 || cmd.y < 0 || cmd.y >= 32000)
+        return false;
     }
-    // 等待合并仅允许在没有发令时进行。每个窗口保留实读全帧，可能出牌时立即交回策略。
-    interval = wake = 0;
-    if (args.empty()) return true;
-    return !mask && steps > 0 && training_number(args, interval) && training_number(args, wake) && args.empty()
-           && interval >= 5 && interval <= 40 && steps <= interval * 8 && wake >= 0 && wake < (1 << 16);
+    return args.empty();
   }
 
-  const char *advance() {
+#if defined(FL_BATCH_PROFILE)
+  std::int64_t advance_ns = 0, read_ns = 0, advance_cpu_ns = 0;
+#endif
+
+  const char *advance(Readable readable) {
+#ifdef FL_FULL_OBSERVATIONS
+    if (!request.empty()) {
+      auto command = request;
+      request = {};
+      return full_request(command, binding.generation, binding.seed, binding.sha, output, last_entities);
+    }
+#endif
     auto packet = binding;
     output.clear();
     if (!steps) return nullptr;
@@ -156,10 +185,10 @@ struct Slot {
     packet.status_tick = -1;
     output.resize(sizeof(packet));
     void *world = read_field<void *>(manager, 0xa8);
-    if (!process_range_is_readable(world, 0x1f0) || g_gs_tick(manager) != tick ||
+    if (!readable(world, 0x1f0) || g_gs_tick(manager) != tick ||
         read_field<std::uint8_t>(world, 0x1e0) || read_field<int>(manager, 0xa0) != packet.seed)
       return "批次世界、种子或起拍变化";
-    if (tick == 0 && !capture_frame(manager, world, output, packet, delta)) return "批次首帧不可读";
+    if (tick == 0 && !capture_frame(manager, world, output, packet, previous, readable, fields)) return "批次首帧不可读";
     for (int o = 0; o < 2; ++o) {
       if (!(mask & (1 << o))) continue;
       auto receipt = submit_local_command(manager, tick, commands[o], true);
@@ -169,25 +198,39 @@ struct Slot {
       packet.bytes[o] = static_cast<int>(receipt.size());
       output += receipt;
     }
+#if defined(FL_BATCH_PROFILE)
+    advance_ns = read_ns = advance_cpu_ns = 0;
+    auto cpu_start = thread_ns();
+    auto checkpoint = monotonic_now_ns();
+#endif
     for (int i = 0; i < steps; ++i) {
       g_orig_gs_step(manager);
       if (read_field<void *>(manager, 0xa8) != world || g_gs_tick(manager) != ++tick)
         return "批次世界变化或拍号不连续";
       ended = read_field<std::uint8_t>(world, 0x1e0) != 0;
-      if (!ended && i + 1 != steps && (!interval || (i + 1) % interval)) continue;
-      int affordable = 0;
-      if (read_field<int>(manager, 0xa0) != packet.seed || !capture_frame(manager, world, output, packet, delta, &affordable))
+      if (!ended && i + 1 != steps) continue;
+#if defined(FL_BATCH_PROFILE)
+      advance_cpu_ns += thread_ns() - cpu_start;
+      const auto read_start = monotonic_now_ns();
+      advance_ns += read_start - checkpoint;
+#endif
+      if (read_field<int>(manager, 0xa0) != packet.seed || !capture_frame(manager, world, output, packet, previous, readable, fields))
         return "批次内存帧不完整或种子变化";
-      if (ended || (affordable & wake)) break;
-      wake >>= 2;
+#if defined(FL_BATCH_PROFILE)
+      checkpoint = monotonic_now_ns();
+      read_ns += checkpoint - read_start;
+      cpu_start = thread_ns();
+#endif
+      if (ended) break;
     }
     if (ended) {
       packet.status_tick = g_gs_tick(manager);
       packet.finalized = read_field<std::uint8_t>(world, 0x1e0) != 0;
       packet.result = read_field<int>(world, 0x1b8);
-      if (!capture_frame(manager, world, output, packet, delta)) return "批次终局复读失败";
+      if (!capture_frame(manager, world, output, packet, previous, readable, fields)) return "批次终局复读失败";
     }
-    std::memcpy(output.data(), &packet, sizeof(packet));
+    if (fields) fields->header.encode(packet, output, 0, sizeof(packet));
+    else std::memcpy(output.data(), &packet, sizeof(packet));
     return nullptr;
   }
 };
@@ -197,21 +240,30 @@ struct Slot {
 struct Group {
   Slot slots[kCapacity];
   int count = 0;
-  bool parallel = false, failed = false;
+  const int capacity = std::min(kWorkers, std::max(1, int(std::thread::hardware_concurrency())));
+  bool indexed = true, failed = false;
   std::vector<std::thread> pool;
-  std::mutex slot_mutex[kCapacity], completion_mutex;
-  std::condition_variable launch[kCapacity], complete;
-  bool ready[kCapacity]{};
+  std::mutex slot_mutex[kWorkers], completion_mutex;
+  std::condition_variable launch[kWorkers], complete;
+  bool ready[kWorkers]{};
+  // 主线程发布本拍的活跃槽位。工作线程在同一屏障内按需领取，保持所有世界同时驻留。
+  int tasks[kCapacity], active = 0;
+  std::atomic<int> next{0};
   std::atomic<bool> stopping{false};
   std::atomic<int> remaining{0};
   std::vector<ReadableRange> ranges;
 
+#if defined(FL_BATCH_PROFILE)
+  std::int64_t worker_ns[kWorkers]{}, cpu_ns[kWorkers]{};
+#endif
+
   void run_slot(int i) {
     auto &slot = slots[i];
     g_training_manager = slot.manager;
-    g_training_ranges = &ranges;
-    slot.error = slot.advance();
-    g_training_ranges = nullptr;
+    auto readable = current_readable();
+    readable.cache->ranges = &ranges;
+    slot.error = slot.advance(readable);
+    readable.cache->ranges = nullptr;
     g_training_manager = nullptr;
   }
 
@@ -222,7 +274,18 @@ struct Group {
       if (stopping) return;
       ready[i] = false;
       lock.unlock();
-      run_slot(i);
+#if defined(FL_BATCH_PROFILE)
+      const auto begin = monotonic_now_ns(), cpu = thread_ns();
+#endif
+      for (;;) {
+        const int job = next.fetch_add(1, std::memory_order_relaxed);
+        if (job >= active) break;
+        run_slot(tasks[job]);
+      }
+#if defined(FL_BATCH_PROFILE)
+      cpu_ns[i] = thread_ns() - cpu;
+      worker_ns[i] = monotonic_now_ns() - begin;
+#endif
       if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> done(completion_mutex);
         complete.notify_one();
@@ -253,9 +316,16 @@ struct Group {
 
   const char *create(std::string_view args) {
     int mode;
-    if (count || g_training_manager || !training_number(args, mode) || (mode < 0 || mode > 2))
+    if (count || g_training_manager || !training_number(args, mode))
       return "批次建局模式错误或尚有对局";
-    parallel = mode != 0;
+    // 普通和技能逐拍训练只接受满宽索引差分。完整观测有独立的 V4 指令流。
+    indexed = true;
+#ifdef FL_FULL_OBSERVATIONS
+    if (mode == 5) indexed = false;
+#endif
+    if (indexed && mode != 2 && mode != 4) return "不支持的原生批次模式";
+    const auto size = 1 + std::count(args.begin(), args.end(), '\t');
+    if (size != kCapacity && (indexed || size != 256)) return "原生批次宽度错误";
     while (!args.empty()) {
       if (count >= kCapacity || args.front() != ' ') return "批次配置格式或数量不符";
       args.remove_prefix(1);
@@ -264,8 +334,13 @@ struct Group {
       if (!g_training_manager) return "批次建局失败";
       auto &slot = slots[count++];
       slot.binding = {};
+#ifdef FL_FULL_OBSERVATIONS
+      slot.request = {};
+      slot.last_entities = 0;
+#endif
       slot.previous.finish(0);
-      slot.delta = mode == 2 ? &slot.previous : nullptr;
+      slot.fields = mode == 4 ? &slot.changes : nullptr;
+      if (slot.fields) slot.changes = {};
       slot.binding.generation = g_training_generation;
       slot.binding.seed = read_field<int>(g_training_manager, 0xa0);
       std::memcpy(slot.binding.sha, g_training_match_hash, 64);
@@ -273,7 +348,7 @@ struct Group {
       g_training_manager = nullptr;
       slot.ended = false;
       slot.steps = 130;
-      slot.tick = slot.mask = slot.interval = slot.wake = 0;
+      slot.tick = slot.mask = 0;
       if (sep == args.npos) break;
       args.remove_prefix(sep + 1);
     }
@@ -282,7 +357,7 @@ struct Group {
   }
 
   const char *prepare(std::string_view args) {
-    if (!count || failed) return "批次不活跃或已失败";
+    if (!indexed || !count || failed) return "批次不活跃或已失败";
     bool active = false;
     for (int i = 0; i < count; ++i) {
       const auto sep = args.find('\t');
@@ -294,7 +369,8 @@ struct Group {
     return active ? nullptr : "没有需要推进的对局";
   }
 
-  std::string execute() {
+  std::string execute(std::vector<std::string_view> *frames = nullptr) {
+    if (indexed && count != kSpanCount * kSpanWidth) return training_error("满批索引宽度不符");
     const auto started = monotonic_now_ns();
     {
       std::lock_guard<std::mutex> lock(g_maps_mutex);
@@ -302,44 +378,90 @@ struct Group {
         refresh_readable_ranges_locked();
       ranges = g_readable_ranges;
     }
-    if (parallel) {
-      // 独立唤醒，先派发长窗口。只由最后一个完成的槽通知主线程。
-      while (static_cast<int>(pool.size()) < count) {
+    active = 0;
+    {
+      // 上一帧实体多的世界通常推进更慢，先派发长窗口和重负载槽。
+      // 排序只影响本次工作领取，回执和帧仍按建局顺序发送。
+      constexpr int buckets = kMaxObservedObjects + 2;
+      int offsets[buckets]{}, rank[kCapacity];
+      for (int i = 0; i < count; ++i) {
+        auto &slot = slots[i];
+        if (!slot.steps) {
+          slot.output.clear();
+          continue;
+        }
+        const auto words = slot.previous.used;
+        int objects = words ? int((words * 4 - sizeof(Frame)) / sizeof(Object)) : 0;
+#ifdef FL_FULL_OBSERVATIONS
+        if (!indexed) objects = slot.last_entities;
+#endif
+        rank[i] = slot.steps > 5 ? buckets - 1 : objects;
+        ++offsets[rank[i]];
+      }
+      for (int i = buckets - 1; i >= 0; --i) {
+        const int n = offsets[i];
+        offsets[i] = active;
+        active += n;
+      }
+      for (int i = 0; i < count; ++i)
+        if (slots[i].steps) tasks[offsets[rank[i]]++] = i;
+      const int workers = std::min(active, capacity);
+      while (static_cast<int>(pool.size()) < workers) {
         int i = static_cast<int>(pool.size());
         pool.emplace_back([this, i] { worker(i); });
       }
-      int active = 0;
-      for (int i = 0; i < count; ++i) {
-        if (slots[i].steps) ++active;
-        else slots[i].output.clear();
-      }
-      remaining = active;
-      for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < count; ++i) {
-          if (!slots[i].steps || (slots[i].steps <= 5) != bool(pass)) continue;
-          {
-            std::lock_guard<std::mutex> lock(slot_mutex[i]);
-            ready[i] = true;
-          }
-          launch[i].notify_one();
+      next = 0;
+      remaining = workers;
+      for (int i = 0; i < workers; ++i) {
+        {
+          std::lock_guard<std::mutex> lock(slot_mutex[i]);
+          ready[i] = true;
         }
+        launch[i].notify_one();
       }
       std::unique_lock<std::mutex> lock(completion_mutex);
       complete.wait(lock, [&] { return remaining.load(std::memory_order_acquire) == 0; });
-    } else {
-      for (int i = 0; i < count; ++i) run_slot(i);
     }
-    std::size_t bytes = 0;
+    BatchIndex index{};
+    std::size_t bytes = indexed ? sizeof(index) : 0;
     for (int i = 0; i < count; ++i) {
       if (slots[i].error) {
         failed = true;
         return training_error(slots[i].error);
       }
+      if (indexed) index.bytes[i / kSpanWidth] += slots[i].output.size();
       bytes += slots[i].output.size();
     }
+#if defined(FL_BATCH_PROFILE)
+    // 各执行槽的时间是并发工作量，不可直接与批次墙钟时间相加。
+    std::int64_t step_sum = 0, step_cpu = 0, read_sum = 0, worker_sum = 0, cpu_sum = 0;
+    for (int i = 0; i < active; ++i) {
+      step_sum += slots[tasks[i]].advance_ns;
+      step_cpu += slots[tasks[i]].advance_cpu_ns;
+      read_sum += slots[tasks[i]].read_ns;
+    }
+    for (int i = 0; i < std::min(active, capacity); ++i) {
+      worker_sum += worker_ns[i];
+      cpu_sum += cpu_ns[i];
+    }
+#endif
     std::string reply = "{\"ok\":true,\"batch_v\":1,\"bytes\":" + std::to_string(bytes)
-                        + ",\"engine_ns\":" + std::to_string(monotonic_now_ns() - started) + "}\n";
+                        + ",\"engine_ns\":" + std::to_string(monotonic_now_ns() - started)
+#if defined(FL_BATCH_PROFILE)
+                        + ",\"advance_cpu_ns\":" + std::to_string(step_cpu)
+                        + ",\"advance_ns\":" + std::to_string(step_sum) + ",\"read_ns\":" + std::to_string(read_sum)
+                        + ",\"workers_ns\":" + std::to_string(worker_sum) + ",\"cpu_ns\":" + std::to_string(cpu_sum)
+                        + ",\"active\":" + std::to_string(active)
+#endif
+                        + "}\n";
+    // 完整观测的各槽已经带行尾，直接借用到下一次调度前。索引差分包仍连续发送。
+    if (!indexed && frames) {
+      for (int i = 0; i < count; ++i)
+        if (!slots[i].output.empty()) frames->emplace_back(slots[i].output);
+      return reply;
+    }
     reply.reserve(reply.size() + bytes);
+    if (indexed) reply.append(reinterpret_cast<const char *>(&index), sizeof(index));
     for (int i = 0; i < count; ++i) reply += slots[i].output;
     return reply;
   }

@@ -16,7 +16,7 @@ def test_stage_rejects_changed_inputs_and_incomplete_file(tmp_path, monkeypatch)
         (tmp_path / (name + ".txt")).write_text(name)
     args = SimpleNamespace(out=tmp_path, pause_before_arena=True, resume_before_arena=None, seed=71)
     key = boundary.identity(args, tmp_path, "parent", {}, ["卡"], 1)
-    assert key["arena_games"] == 500 and key["target"] == 1
+    assert key["version"] == 6 and key["arena_games"] == 1024 and key["target"] == 1
     assert key["sources"]["training_core.cpp"] == boundary.fingerprint(boundary.SOURCE)
     for header in boundary.HEADERS:
         assert key["sources"][header.name] == boundary.fingerprint(header)

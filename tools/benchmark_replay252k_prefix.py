@@ -26,7 +26,7 @@ class Archive(_Fl16OfflineBackend):
     """以原始响应驱动同一采集代码，命令与归档有差异立即停止。"""
 
     def __init__(self, path, tmp):
-        super().__init__("127.0.0.1", 26790, 45, records=tmp)
+        super().__init__(records=tmp)
         with zstandard.open(path, "rt") as stream:
             data = [json.loads(line) for line in stream]
         self.status_record = data[-1]["status"]

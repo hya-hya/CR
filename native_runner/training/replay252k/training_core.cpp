@@ -217,17 +217,6 @@ std::tuple<Tensor, Tensor> ppo_loss(const Tensor& logp, const Tensor& value, con
   return {actor + 0.5 * at::mse_loss(value, returns), kl};
 }
 
-Tensor transfer_loss(const Tensor& logits, const Tensor& u, const OptionalTensor& previous, const Tensor& cards,
-                     const Tensor& cells, const Tensor& allowed, const Tensor& rewards, const Weights& w) {
-  TORCH_CHECK(logits.dim() == 2 && cards.dim() == 1 && cards.size(0) == logits.size(0) &&
-              cards.sizes() == rewards.sizes() && cards.sizes() == cells.sizes(), "交叉博弈批次维度不符");
-  auto grid = placement(u, previous, cards, allowed, w);
-  auto grid_logp = selected_logp(grid, cells);
-  auto logp = at::log_softmax(logits, -1).gather(1, cards.unsqueeze(1)).squeeze(1);
-  auto weights = rewards.exp();
-  return -(weights * (logp + grid_logp)).sum() / weights.sum();
-}
-
 #include "replay_training.inc"
 
 }  // 匿名命名空间
@@ -245,7 +234,6 @@ TORCH_LIBRARY(cr_replay252k, m) {
   m.def("advantages(float[] rewards, float[] values, float[] durations, float gamma, float gae_lambda, "
         "float mc_mix=0.) -> float[]", TORCH_FN(advantages));
   m.def("ppo_loss", TORCH_FN(ppo_loss));
-  m.def("transfer_loss", TORCH_FN(transfer_loss));
   m.def("replay_forward", TORCH_FN(replay_forward));
   m.def("replay_objective(Tensor history, Tensor target, Tensor selected, Tensor result, Tensor? game, Tensor? rarity, "
         "Tensor[] labels, Dict(str, Tensor) policy, Dict(str, Tensor) aux, Dict(str, Tensor) heads, "

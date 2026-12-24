@@ -31,11 +31,17 @@ from pull_device_inputs import pull_all
 
 
 class OfflineModelTest(unittest.TestCase):
-    def test_single_opponent_and_verified_replay_weights(self):
+    def test_verified_offline_opponents(self):
         from dataclasses import replace
 
         catalog = local_catalog()
-        self.assertEqual([m.id for m in catalog.models], ["hog26_tactics"])
+        self.assertEqual([m.id for m in catalog.models], ["hog26_tactics", "firstlight_hog26_legacy"])
+        self.assertEqual(catalog.default, "hog26_tactics")
+        teacher = catalog.select("firstlight_hog26_legacy")
+        self.assertIsNone(teacher.replay_checkpoint)
+        teacher.verify()
+        with self.assertRaisesRegex(ValueError, "权重摘要不匹配"):
+            replace(teacher, sha256="0"*64).verify()
         model = catalog.select()
         self.assertEqual(model.deck, "hog26")
         model.verify()

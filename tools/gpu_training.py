@@ -33,9 +33,7 @@ def training_dir(pid):
 def _output_arg(args):
     for module, flag in (("native_runner.training.v4.train_imitation_cache", "--output-dir"),
                          ("native_runner.training.v4.train_live_offline_rl", "--out"),
-                         ("tools.train_ppo_fl16", "--out"),
-                         ("native_runner.training.replay252k.train", "--out"),
-                         ("native_runner.crx_engine.re.ppo_selfplay", "--out")):
+                         ("native_runner.training.replay252k.train", "--out")):
         if module in args or module.replace(".", "/") + ".py" in args or any(
                 arg.endswith("/" + module.replace(".", "/") + ".py") for arg in args):
             for i, arg in enumerate(args):

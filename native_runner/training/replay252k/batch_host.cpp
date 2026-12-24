@@ -1,10 +1,16 @@
-// 原生普通牌组的批量采集器。只消费独立训练桥实读的内存帧和回执。
+// 原生牌组的批量采集器。只消费独立训练桥实读的内存帧和回执。
 // 推理输入、已执行事件和可供复核的轨迹共享一次解包，任何一局证据异常都会拒绝整个更新。
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <functional>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <cstdio>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -51,15 +57,6 @@ template <class T> void append(string &s, T n) {
   s.append(text, ret.ptr);
 }
 
-struct Memory {
-  int ages[kCards]{}, cells[kCards]{};
-  void play(int card, int cell) {
-    for (auto &age : ages) if (age > 0 && age < 16) ++age;
-    ages[card] = 1;
-    cells[card] = cell + 1;
-  }
-};
-
 // 双方每路按纵深四等分，各记录存活单位数量和血量。塔单列。
 using Forces = std::array<int, 2 * 2 * 4 * 2>;
 struct Board {
@@ -68,19 +65,29 @@ struct Board {
 };
 static_assert(sizeof(Board) == 82 * sizeof(int));
 
-// 每个决策只传至多两个新增事件及本侧公开轮转。落点按行展开，0 方转 180 度。
-struct Input {
-  int length, added, elixir, active, slots[4];
+using Special = std::array<int, 112>;
+// 与 batch_field.py 共享整数布局。源行按策略视角，活实体按世界只上传一次。
+// 0..19 为事件与费用，20..37 为原始塔和手牌，38..53 为技能，54..59 为索引。
+struct Source {
+  int length, added, elixir, cast, costs[4];
   Token tokens[2];
-  Memory memory;
-  std::uint8_t legal[4][kCells];
+  int tick, elapsed, hand[4], hp[6], maximum[6];
+  int skill[16];
+  int owner, world, sample, destroyed, count, obstacles;
+};
+struct Unit { int x, y, hp, owner, width, height; };
+// 设备只回传可出牌、压缩格表及实际进入策略的局势。原生回执仍独立校验。
+struct Decision {
+  int slots[4];
+  std::uint32_t legal[4][18];
   Board board;
 };
-static_assert(sizeof(Input) == (844 + 82) * sizeof(int));
+static_assert(sizeof(Source) == 60 * 4 && sizeof(Unit) == 6 * 4 && sizeof(Decision) == 158 * 4);
 struct Row {
+  Special extra{};
   Board board;
   int length, elixir, slots[4], card, cell, request;
-  double value, logp, reward, duration;
+  double value, logp, terminal_delay, duration;
   std::array<std::uint8_t, kCells> legal{};
 };
 struct Pending {
@@ -89,42 +96,41 @@ struct Pending {
 };
 struct Side {
   vector<Token> history{Token{}};
-  Memory memory;
   vector<Row> rows;
   Pending pending;
   struct Request { int hand, id, x, y; };
   vector<Request> requests;
-  double base = 0., slope = 0., value = 0.;
   int plays = 0, last_tick = 0, added = 1, lane = 0;
-  void event(int tick, bool own, const Pending &p, const vector<int> &cuts) {
+  void event(int tick, bool own, const Pending &p, const vector<int> &cuts, bool reveal = false) {
     require(tick >= last_tick && tick <= kEnd && history.size() < kLimit, "已执行事件的时序或数量异常");
     int delta = static_cast<int>(std::lower_bound(cuts.begin(), cuts.end(), tick - last_tick) - cuts.begin());
-    history.push_back({p.vocab, own ? 2 : 1, own ? p.cell + 1 : 0, tick / 20, delta, int(history.size())});
+    history.push_back({p.vocab, own ? 2 : 1, own ? p.cell + 1 : (reveal ? kCells - p.cell : 0), tick / 20, delta, int(history.size())});
     last_tick = tick;
     ++added;
-    if (own) {
-      memory.play(p.vocab, p.cell);
-      ++plays;
-    }
+    if (own) ++plays;
   }
 };
 struct Spec {
   int vocab = 0, width = 0, height = 0;
 };
-struct Obstacle { int x, y, width, height; };
 struct Tower { std::uint32_t id = 0; int max_hp = 0; };
 struct Game {
   int seed, tick = 0, requested = 130, result = -2, windows = 0;
   std::uint64_t gen = 0;
   string sha;
   int decks[2][8][2];
+  int forms[2][8]{};
+  bool skills = false;
+  Controllers controllers{};
+  int world = 0, count = 0, obstacles = 0;
+  int caster[2][4]{};
+  int casts[2]{}, unconfirmed[2]{}, missed[2]{}, evolved[2][8]{};
   Side sides[2];
   Tower towers[6]{};
   int hp[6]{};
-  Forces forces[2][13]{};
   Frame last{};
-  double potential = 0;
   string packets;
+  SkillDelta changes{};
   DeltaFrame previous;
   bool ended() const { return last.ended; }
   int outcome() const { return result < 0 ? 0 : (result == 0 ? 1 : -1); }
@@ -132,22 +138,100 @@ struct Game {
 
 #include "batch_trace.inc"
 
+// 批次归档共享同一个只读缓冲区，压缩、校验和摘要不再逐次复制整局文本。
+struct TraceBuffer {
+  string bytes;
+  bool matches(py::bytes raw) const {
+    const auto data = static_cast<string_view>(raw);
+    py::gil_scoped_release release;
+    return data == bytes;
+  }
+};
+
+// 每批复用同一组宿主线程。主线程也领取区间，所有线程归还后才能读写下一拍。
+// 工作线程只接触已经校验过形状的原始缓冲区，异常在所有工作完成后传回 Python。
+class SpanPool {
+  std::mutex mutex_;
+  std::condition_variable start_, done_;
+  std::vector<std::thread> threads_;
+  std::function<void(int)> task_;
+  std::exception_ptr failure_;
+  std::atomic<int> next_{0};
+  int epoch_ = 0, remaining_ = 0;
+  bool stopped_ = false;
+
+  void drain() {
+    try {
+      for (;;) {
+        const int i = next_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= kSpanCount) return;
+        task_(i);
+      }
+    } catch (...) {
+      std::lock_guard lock(mutex_);
+      if (!failure_) failure_ = std::current_exception();
+    }
+  }
+
+  void worker() {
+    int last = 0;
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      start_.wait(lock, [&] { return stopped_ || epoch_ != last; });
+      if (stopped_) return;
+      last = epoch_;
+      lock.unlock();
+      drain();
+      lock.lock();
+      if (!--remaining_) done_.notify_one();
+    }
+  }
+
+public:
+  void run(std::function<void(int)> task) {
+    while (threads_.size() < 7) threads_.emplace_back([this] { worker(); });
+    std::unique_lock lock(mutex_);
+    next_ = 0;
+    failure_ = nullptr;
+    task_ = std::move(task);
+    remaining_ = int(threads_.size());
+    ++epoch_;
+    lock.unlock();
+    start_.notify_all();
+    drain();
+    lock.lock();
+    done_.wait(lock, [&] { return remaining_ == 0; });
+    task_ = {};
+    if (failure_) std::rethrow_exception(failure_);
+  }
+
+  ~SpanPool() {
+    {
+      std::lock_guard lock(mutex_);
+      stopped_ = true;
+    }
+    start_.notify_all();
+    for (auto &thread : threads_) thread.join();
+  }
+};
+
+enum class Rows { All, Learner };
+
 class Batch {
-  int width_, stride_, windows_;
-  Array<int> uniform_;
+  static constexpr int width_ = kSpanCount * kSpanWidth;
+  bool skills_, paired_, reveal_enemy_cells_ = false, reveal_both_ = false;
   vector<Game> games_;
   vector<int> cuts_;
-  Array<std::uint8_t> masks_;
-  Array<int> inputs_;
+  Array<int> sources_, units_, decisions_;
   std::unordered_map<int, Spec> table_;
-  double gamma_, beta_;
   bool expect_reply_ = true, complete_ = false;
   std::uint64_t generation_;
-  vector<Obstacle> obstacles_;
-
-  Input &input(const Side &side) {
-    return reinterpret_cast<Input *>(inputs_.mutable_data())[side.lane];
-  }
+  std::unique_ptr<SpanPool> pool_;
+  std::array<string, kSpanCount> commands_;
+  Source *source_;
+  Unit *units_data_;
+  int *decision_;
+  int decision_words_;
 
   void verify_players(const Game &game, const Frame &frame) {
     for (int o = 0; o < 2; ++o) {
@@ -158,8 +242,8 @@ class Batch {
       for (int i = 0; i < 8; ++i) {
         const auto &c = p.deck[i];
         require(c.id == game.decks[o][i][0] && c.level == game.decks[o][i][1] &&
-                c.command == c.id && (c.parameter & 15) == 0 &&
-                ((c.parameter >> 22) & 63) == unsigned(i + 1), "普通牌组身份、选择槽位、形态或等级变化");
+                c.command == c.id && ((c.parameter & 15) == 0 || (c.parameter & 15) == unsigned(game.forms[o][i])) &&
+                ((c.parameter >> 22) & 63) == unsigned(i + 1), "牌组身份、选择槽位、形态或等级变化");
       }
       for (int slot : p.hand) {
         if (slot == -1) continue;
@@ -176,12 +260,11 @@ class Batch {
   }
 
   // 坐标只用于首帧绑定。后续要求同一个原生实体，不能把重用的实体槽当作塔。
-  int field(Game &game, const Frame &frame, Reader &reader, double &potential) {
+  int field(Game &game, const Frame &frame, Reader &reader) {
     constexpr int xs[] = {9000, 3500, 14500}, ys[] = {3000, 6500, 6500};
     int hp[6]{}, seen = 0;
-    obstacles_.clear();
-    const int sample = game.windows % 13;
-    for (auto &history : game.forces) history[sample].fill(0);
+    game.count = game.obstacles = 0;
+    std::memset(game.caster, 0, sizeof(game.caster));
     for (int i = 0; i < frame.count; ++i) {
       auto obj = reader.get<Object>();
       if (!obj.id) continue;
@@ -201,27 +284,31 @@ class Batch {
         break;
       }
       if (!tower && obj.max_hp > 0 && obj.hp > 0) {
-        if (obj.owner == 0 || obj.owner == 1) {
-          for (int o = 0; o < 2; ++o) {
-            const int x = o ? obj.x : 18000 - obj.x, y = o ? obj.y : 32000 - obj.y;
-            const int region = (obj.owner != o) * 8 + (x >= 9000) * 4 + std::clamp(y / 8000, 0, 3);
-            auto &force = game.forces[o][sample];
-            ++force[region * 2];
-            force[region * 2 + 1] += obj.hp;
+        if (skills_ && (obj.owner == 0 || obj.owner == 1)) {
+          const auto &a = game.controllers.side[obj.owner];
+          if (a.count == 1 && obj.id == a.members[0] && obj.gid == a.character) {
+            auto *c = game.caster[obj.owner];
+            c[0] = obj.x; c[1] = obj.y; c[2] = obj.hp; c[3] = obj.max_hp;
           }
         }
-        auto it = table_.find(obj.card);
-        if (it != table_.end() && it->second.width)
-          obstacles_.push_back({obj.x, obj.y, it->second.width, it->second.height});
+        const auto it = table_.find(obj.card);
+        const bool obstacle = it != table_.end() && it->second.width;
+        if (!obstacle && obj.owner != 0 && obj.owner != 1) continue;
+        // 建筑排在前面。无阵营的障碍仍参与碰撞，但不计入任一方兵力。
+        auto unit = [&](int i) -> Unit & {
+          return units_data_[((i / 16) * width_ + game.world) * 16 + i % 16];
+        };
+        unit(game.count) = {obj.x, obj.y, obj.hp, obj.owner, obstacle ? it->second.width : 0,
+                            obstacle ? it->second.height : 0};
+        if (obstacle) std::swap(unit(game.count), unit(game.obstacles++));
+        ++game.count;
       }
     }
     if (!frame.tick) require(seen == 63, "缺少首帧六塔");
     std::copy_n(hp, 6, game.hp);
     int destroyed = 0;
-    potential = frame.crowns[0] - frame.crowns[1];
     for (int i = 0; i < 6; ++i) {
       if (i % 3 && !hp[i]) destroyed |= 1 << (2 * (i / 3) + i % 3 - 1);
-      potential += (i < 3 ? -1 : 1) * (1. - double(hp[i]) / game.towers[i].max_hp);
     }
     for (int o = 0; o < 2; ++o) {
       const int k = o * 3;
@@ -232,7 +319,6 @@ class Batch {
       require(frame.result >= -1 && frame.result <= 1 &&
               (frame.result != -1 || (frame.crowns[0] == frame.crowns[1] && !hp[0] == !hp[3])),
               "原生终局、王塔或平局证据冲突");
-      potential = 0;
     }
     return hp[0] && hp[3] ? destroyed : -1;
   }
@@ -242,44 +328,9 @@ class Batch {
     return cell * 1000 + 500 + (dimension && dimension % 2 == 0 ? (owner ? -500 : 500) : 0);
   }
 
-  bool legal(std::uint8_t *dst, const Spec &spec, int owner, int destroyed) {
-    const auto *src = masks_.data() + ((spec.vocab * 2 + owner) * 16 + destroyed) * kCells;
-    std::memcpy(dst, src, kCells);
-    if (spec.width && !obstacles_.empty()) {
-      for (int i = 0; i < kCells; ++i) {
-        if (!dst[i]) continue;
-        const int cell = owner ? i : 575 - i;
-        int x = coordinate(cell % 18, spec.width, owner), y = coordinate(cell / 18, spec.height, owner);
-        for (const auto &other : obstacles_) {
-          if (2 * std::abs(x - other.x) < 1000 * (spec.width + other.width) &&
-              2 * std::abs(y - other.y) < 1000 * (spec.height + other.height)) {
-            dst[i] = 0;
-            break;
-          }
-        }
-      }
-    }
-    return std::memchr(dst, 1, kCells);
-  }
-
-  // 每个五拍决策提前分配独立的门随机数。1 表示零，0 仅用于无合法牌的行。
-  int gate_draw(const Side &side, int tick) const {
-    require(tick >= 130 && tick < 7200 && (tick - 130) % stride_ == 0, "门采样拍号错误");
-    const int value = uniform_.data()[side.lane * 1440 + (tick - 130) / stride_];
-    require(value > 0 && value <= 16777216, "门采样随机数越界");
-    return value;
-  }
-
-  bool may_play(const Side &side, int tick) const {
-    if (tick >= kEnd) return false;
-    // 对全部可能的真实圣水取保守上界。边界附近始终回到设备外的完整门判断。
-    const double limit = 1. / (1. + std::exp(-(side.base + std::max(0., side.slope))));
-    return (gate_draw(side, tick) - 1) / 16777216. <= limit + 1e-6;
-  }
-
-  void features(Game &game, int o, int destroyed) {
+  void stage(Game &game, int o, int destroyed) {
     auto &side = game.sides[o];
-    auto &x = input(side);
+    auto &x = source_[side.lane];
     x = {};
     if (game.ended() || game.tick >= kEnd || destroyed < 0) return;
     const auto &p = game.last.players[o];
@@ -289,39 +340,75 @@ class Batch {
     for (int i = 0; i < x.added; ++i) x.tokens[i] = side.history[x.length - x.added + i];
     side.added = 0;
     x.elixir = p.elixir;
-    x.memory = side.memory;
-    auto &board = x.board;
-    board.tick = game.tick;
-    board.elapsed = game.tick - side.last_tick;
-    const int sample = game.windows - 1;
-    board.now = game.forces[o][sample % 13];
-    board.past = game.forces[o][std::max(0, sample - 12) % 13];
+    x.tick = game.tick;
+    x.elapsed = game.tick - side.last_tick;
+    x.owner = o;
+    x.world = game.world;
+    x.sample = game.windows - 1;
+    x.destroyed = destroyed;
+    x.count = game.count;
+    x.obstacles = game.obstacles;
     for (int i = 0; i < 6; ++i) {
-      const int k = i % 3;
-      const int index = (i < 3 ? o : 1 - o) * 3 + (o || !k ? k : 3 - k);
-      board.hp[i] = game.hp[index];
-      board.maximum[i] = game.towers[index].max_hp;
+      x.hp[i] = game.hp[i];
+      x.maximum[i] = game.towers[i].max_hp;
+    }
+    if (skills_) {
+      auto &e = x.skill;
+      const auto &a = game.controllers.side[o];
+      for (int i = 0; i < 3; ++i)
+        if (game.forms[o][i]) e[4+i] = table_.at(p.deck[i].id).vocab;
+      e[7] = a.slot < 0 ? -1 : a.state;
+      e[8] = a.charges;
+      std::copy_n(game.caster[o], 4, e + 9);
+      e[13] = a.cost;
+      e[14] = a.remaining;
+      x.cast = e[15] = a.ready(p.elixir) && e[12] > 0;
     }
     for (int slot = 0; slot < 4; ++slot) {
       int ds = p.hand[slot];
       if (ds == -1) continue;
       const auto &card = p.deck[ds];
-      board.hand[slot] = table_.at(card.id).vocab;
-      if (int(card.parameter >> 28) * 10000 > p.elixir) continue;
-      const Spec &spec = table_.at(card.id);
-      if (legal(x.legal[slot], spec, o, destroyed)) {
-        x.slots[slot] = spec.vocab;
-        x.active = gate_draw(side, game.tick);
-      }
+      x.hand[slot] = table_.at(card.id).vocab;
+      x.costs[slot] = int(card.parameter >> 28) * 10000;
+      if (skills_) x.skill[slot] = card.parameter & 15;
     }
   }
 
   void confirm_actions(Game &game, const Frame &frame) {
     for (int o = 0; o < 2; ++o) {
       auto &p = game.sides[o].pending;
+      if (p.vocab == 1) {
+        const auto &a = game.controllers.side[o];
+        const auto &before = game.last.players[o];
+        // 入队与实际发动分开统计。动作始终按采样概率计入 PPO，绝不替玩家补发。
+        const bool depleted = a.count == 1 && a.members[0] == unsigned(p.id) && a.charges == 0;
+        if (before.elixir - frame.players[o].elixir > 20000 && depleted)
+          ++game.casts[o];
+        else {
+          ++game.unconfirmed[o];
+          static std::atomic<int> reported{0};
+          if (++reported <= 6)
+            std::fprintf(stderr, "技能尚未证实 %d %d %d %d %d %d %u %d %d %d\n", game.seed, game.tick, o, before.elixir, frame.players[o].elixir,
+                      p.id, a.members[0], a.state, a.charges, a.slot);
+        }
+        p = {};
+        continue;
+      }
       if (p.hand < 0) continue;
+      if (skills_ && frame.players[o].hand[p.hand] == p.slot) {
+        ++game.missed[o];
+        static std::atomic<int> reported{0};
+        if (++reported <= 6) std::fprintf(stderr, "普通出牌未轮转 %d %d %d %d %d %d\n",game.seed,game.tick,o,p.id,p.x,p.y);
+        p = {};
+        continue;
+      }
+      if ((game.last.players[o].deck[p.slot].parameter & 15) == 1) ++game.evolved[o][p.slot];
       require(frame.players[o].hand[p.hand] != p.slot, "命令已入队但手牌未轮转");
-      for (int view = 0; view < 2; ++view) game.sides[view].event(game.tick + 1, o == view, p, cuts_);
+      // 仅传递已经执行且轮转核验通过的公开出牌。另一侧视角旋转 180 度。
+      for (int view = 0; view < 2; ++view) {
+        const bool reveal = reveal_enemy_cells_ && (!paired_ || reveal_both_ || game.sides[view].lane >= width_);
+        game.sides[view].event(game.tick + 1, o == view, p, cuts_, reveal);
+      }
       p = {};
     }
   }
@@ -336,8 +423,7 @@ class Batch {
     require(packet.generation == game.gen && packet.seed == game.seed &&
             string_view(packet.sha, 64) == game.sha && packet.observed == game.tick &&
             (packet.finalized == 0 || packet.finalized == 1) &&
-            packet.frames > packet.finalized && packet.frames <= windows_ + 1 &&
-            (game.tick || (packet.frames == 2 && !packet.finalized)), "对局配置摘要、拍号或帧数错误");
+            (game.tick ? packet.frames == 1 + packet.finalized : packet.frames == 2 && !packet.finalized), "对局配置摘要、拍号或帧数错误");
     for (int o = 0; o < 2; ++o) {
       auto &pending = game.sides[o].pending;
       require(reader.take(packet.bytes[o]) == pending.receipt, "批次出牌回执与槽位、拍号或命令不符");
@@ -346,36 +432,34 @@ class Batch {
     const int frames = packet.frames - packet.finalized;
     for (int j = 0; j < frames; ++j) {
       const char *frame_start = reader.data.data();
+      if (skills_) game.controllers = reader.get<Controllers>();
       auto frame = reader.get<Frame>();
       const bool first = packet.observed == 0 && j == 0;
-      const int next_tick = packet.observed ? std::min(target, game.tick + stride_) : target;
       const bool last = j + 1 == frames;
       require(frame.count >= 1 && frame.count <= 256 && frame.queue == 0 &&
               (frame.ended == 0 || frame.ended == 1) &&
               (first ? frame.tick == 0 && !frame.ended && !frame.crowns[0] && !frame.crowns[1] :
-               frame.tick > game.tick && frame.tick <= next_tick && (frame.tick == next_tick || frame.ended) &&
+               frame.tick == target &&
                frame.ended == (last && packet.finalized)), "批次推进不连续、命令残留或实体溢出");
       verify_players(game, frame);
-      double potential;
-      const int destroyed = field(game, frame, reader, potential);
+      const int destroyed = field(game, frame, reader);
       if (!first) {
         confirm_actions(game, frame);
         if (frame.ended) {
           require(packet.status_tick == frame.tick && packet.result == frame.result &&
-                  reader.take(sizeof(Frame) + frame.count * sizeof(Object)) ==
-                      string_view(frame_start, sizeof(Frame) + frame.count * sizeof(Object)), "原生终局复读不一致");
+                  reader.take(reader.data.data() - frame_start) ==
+                      string_view(frame_start, sizeof(Frame) + frame.count * sizeof(Object) + (skills_ ? sizeof(Controllers) : 0)), "原生终局复读不一致");
           game.result = frame.result;
           require(game.sides[0].plays && game.sides[1].plays, "缺少双方已执行动作");
         } else {
           require((!last || packet.status_tick == -1) && frame.tick < 7200, "状态与原生终局不一致");
         }
         double dt = (frame.tick - game.tick) / 5.;
-        double reward = game.outcome() + beta_ * (std::pow(gamma_, dt) * potential - game.potential);
         for (int o = 0; o < 2; ++o) {
           auto &rows = game.sides[o].rows;
           if (!rows.empty()) {
             auto &row = rows.back();
-            row.reward += std::pow(gamma_, row.duration) * (o ? -reward : reward);
+            if (frame.ended) row.terminal_delay = row.duration;
             row.duration += dt;
           }
         }
@@ -383,46 +467,56 @@ class Batch {
       }
       game.tick = frame.tick;
       game.last = frame;
-      game.potential = potential;
-      if (!first) {
-        for (int o = 0; o < 2; ++o) {
-          features(game, o, destroyed);
-          auto &side = game.sides[o];
-          const auto &x = input(side);
-          if (!last && x.active) {
-            require(!may_play(side, frame.tick), "合并等待时遗漏可能出牌的窗口");
-            const double g = side.base + side.slope * (x.elixir / 100000.);
-            const double logp = -std::max(0., g) - std::log1p(std::exp(-std::abs(g)));
-            const float wait[] = {0, 0, float(side.value), float(logp)};
-            select(game, o, wait);
-          }
-        }
-      }
+      if (!first) for (int o = 0; o < 2; ++o) stage(game, o, destroyed);
     }
     game.packets.append(start, reader.data.data() - start);
   }
 
   void select(Game &game, int o, const float *pick) {
     auto &side = game.sides[o];
-    const auto &x = input(side);
-    if (!x.active) return;
+    const auto &x = source_[side.lane];
+    if (!x.length) return;
+    const auto *data = decision_ + side.lane * decision_words_;
+    const auto &view = *reinterpret_cast<const Decision *>(data);
+    bool active = x.cast;
+    for (int i = 0; i < 4; ++i) {
+      const int card = view.slots[i];
+      require(!card || (card == x.hand[i] && x.costs[i] <= x.elixir), "设备返回了不可用的手牌");
+      active |= card != 0;
+    }
+    require(view.board.tick == game.tick && view.board.elapsed == x.elapsed, "设备局面与当前拍不一致");
+    if (!active) return;
     for (int j = 0; j < 4; ++j) require(std::isfinite(pick[j]), "决策出现非有限值");
     require(pick[0] >= 0 && pick[0] < kCards && pick[0] == int(pick[0]) && pick[1] >= 0 &&
             pick[1] < kCells && pick[1] == int(pick[1]) && pick[3] <= 1e-5, "动作编号或行为概率错误");
     side.rows.emplace_back();
     auto &row = side.rows.back();
-    row.board = x.board;
+    row.board = view.board;
+    if (skills_) std::copy_n(data + sizeof(Decision) / 4, 112, row.extra.begin());
     row.length = x.length;
     row.elixir = x.elixir;
-    std::copy_n(x.slots, 4, row.slots);
+    std::copy_n(view.slots, 4, row.slots);
     row.card = int(pick[0]);
     row.cell = int(pick[1]);
     row.value = pick[2];
     row.logp = pick[3];
     if (!row.card) return;
-    int hand = int(std::find(x.slots, x.slots + 4, row.card) - x.slots);
-    require(hand < 4 && x.legal[hand][row.cell], "采样了非法牌或落点");
-    std::copy_n(x.legal[hand], kCells, row.legal.begin());
+    if (row.card == 1) {
+      auto &p = side.pending;
+      require(skills_ && row.extra[15] && !row.cell, "没有唯一合法的施法者");
+      p.vocab = 1;
+      p.id = game.controllers.side[o].members[0];
+      row.request = int(side.requests.size());
+      side.requests.push_back({-1, p.id, 0, 0});
+      write_parts(p.receipt, R"({"ok":true,"async":true,"executeTick":)", game.tick+1,
+                  R"(,"queuedTick":)", game.tick, R"(,"generation":)", game.gen, R"(,"owner":)", o, "}");
+      return;
+    }
+    int hand = int(std::find(view.slots, view.slots + 4, row.card) - view.slots);
+    require(hand < 4, "采样了非法牌");
+    for (int i = 0; i < kCells; ++i)
+      row.legal[i] = (view.legal[hand][i / 32] >> (i % 32)) & 1U;
+    require(row.legal[row.cell], "采样了非法落点");
     auto &p = side.pending;
     p.hand = hand;
     p.slot = game.last.players[o].hand[hand];
@@ -441,110 +535,167 @@ class Batch {
   }
 
  public:
-  Batch(int width, int stride, int windows, Array<int> uniform, const vector<int> &seeds, const vector<string> &hashes, const vector<int> &owners,
+  Batch(const vector<int> &seeds, const vector<string> &hashes, const vector<int> &owners,
         const Array<int> &decks, const vector<std::array<int, 4>> &specs, const vector<int> &cuts,
-        Array<std::uint8_t> masks, Array<int> inputs, double gamma, double beta, std::uint64_t previous)
-      : width_(width), stride_(stride), windows_(windows), uniform_(uniform), cuts_(cuts), masks_(masks), inputs_(inputs),
-        gamma_(gamma), beta_(beta), generation_(previous) {
+        Array<int> sources, Array<int> units, Array<int> decisions, std::uint64_t previous)
+      : cuts_(cuts), sources_(sources), units_(units), decisions_(decisions),
+        generation_(previous) {
     int count = int(seeds.size());
-    require(windows >= 1 && windows <= 8 && uniform_.size() == 2 * width * 1440, "等待窗口或门采样缓冲区错误");
-    require(count > 0 && width >= count && width <= 32 && (stride == 5 || stride == 10 || stride == 15 ||
-            stride == 20 || stride == 25 || stride == 30 || stride == 40) && hashes.size() == seeds.size() &&
-            owners.size() == seeds.size() && decks.size() == count * 32 && inputs_.ndim() == 2 &&
-            inputs_.shape(0) == 2 * width && inputs_.shape(1) == sizeof(Input) / sizeof(int) && inputs_.writeable() &&
-            masks_.size() == kCards * 2 * 16 * kCells && std::is_sorted(cuts.begin(), cuts.end()) &&
-            cuts.size() < 32 && gamma > 0 && gamma <= 1 && std::isfinite(beta), "采集配置或输入缓冲区错误");
+    skills_ = decks.ndim() == 4 && decks.shape(3) == 3;
+    require(count == width_, "原生博弈要求单批 1024 局");
+    require(hashes.size() == seeds.size() &&
+            owners.size() == seeds.size() && decks.size() == count * (skills_ ? 48 : 32) &&
+            sources_.ndim() == 2 && sources_.shape(0) == 2 * width_ && sources_.shape(1) == 60 && sources_.writeable() &&
+            units_.ndim() == 4 && units_.shape(0) == 16 && units_.shape(1) == width_ &&
+            units_.shape(2) == 16 && units_.shape(3) == 6 && units_.writeable() &&
+            decisions_.ndim() == 2 && decisions_.shape(0) == 2 * width_ && decisions_.shape(1) == 158 + (skills_ ? 112 : 0) &&
+            decisions_.writeable() && std::is_sorted(cuts.begin(), cuts.end()) &&
+            cuts.size() < 32, "采集配置或设备局面缓冲区错误");
+    source_ = reinterpret_cast<Source *>(sources_.mutable_data());
+    units_data_ = reinterpret_cast<Unit *>(units_.mutable_data());
+    decision_ = decisions_.mutable_data();
+    decision_words_ = int(decisions_.shape(1));
     for (auto spec : specs) {
       require(spec[1] >= 2 && spec[1] < kCards && spec[2] >= 0 && spec[3] >= 0, "卡牌词表无效");
       table_.emplace(spec[0], Spec{spec[1], spec[2], spec[3]});
     }
+    paired_ = owners[0] >= 0;
     games_.resize(count);
     for (int i = 0; i < count; ++i) {
       auto &g = games_[i];
+      g.world = i;
       g.seed = seeds[i];
       g.sha = hashes[i];
       require(g.sha.size() == 64 && owners[i] >= -1 && owners[i] <= 1 &&
               (owners[i] == -1) == (owners[0] == -1), "对局摘要或阵营不符");
-      std::memcpy(g.decks, decks.data() + i * 32, sizeof(g.decks));
+      g.skills = skills_;
+      // 满宽长局预留虚拟空间，减少每个窗口内复制全部历史包的次数。
+      if (skills_) g.packets.reserve(2 * 1024 * 1024);
+      if (skills_) {
+        for (int o = 0; o < 2; ++o) for (int j = 0; j < 8; ++j) {
+          const int *src = decks.data() + (16*i + 8*o + j)*3;
+          g.decks[o][j][0] = src[0]; g.decks[o][j][1] = src[1];
+          g.forms[o][j] = src[2];
+          require(!src[2] || ((j == 0 || j == 2) && src[2] == 1) ||
+                  (j == 1 && src[2] == 2 && src[0] == 26000014), "不支持的特殊槽");
+        }
+      } else std::memcpy(g.decks, decks.data() + i * 32, sizeof(g.decks));
       for (int o = 0; o < 2; ++o) {
         auto &side = g.sides[o];
-        side.lane = owners[i] < 0 ? 2 * i + o : (owners[i] == o ? width : 0) + i;
-        side.rows.reserve(1 + kEnd / stride);
+        side.lane = owners[i] < 0 ? 2 * i + o : (owners[i] == o ? width_ : 0) + i;
+        side.rows.reserve(kEnd - 130);
         for (auto &c : g.decks[o]) require(table_.count(c[0]), "未登记的卡牌");
       }
     }
   }
 
-  bool consume(py::bytes payload, bool delta) {
-    require(expect_reply_ && !complete_, "没有待确认请求");
-    Reader reader{static_cast<string_view>(payload)};
-    complete_ = true;
+  void decode(Reader &reader, int begin, int end) {
     string raw;
-    for (auto &g : games_) {
+    for (int i = begin; i < end; ++i) {
+      auto &g = games_[i];
       if (g.ended()) continue;
-      if (delta) {
-        // 还原后沿用完整包的所有检查，归档中没有差分依赖。
-        const Packet packet = reader.get<Packet>();
-        require(packet.frames > 0 && packet.frames <= windows_ + 1, "差分包帧数错误");
-        raw.assign(reinterpret_cast<const char *>(&packet), sizeof(packet));
-        for (int size : packet.bytes) raw.append(reader.take(size));
-        for (int i = 0; i < packet.frames; ++i)
-          require(g.previous.decode(reader, raw), "差分帧长度、实体数或校验值错误");
-        Reader restored{raw};
-        consume_game(g, restored);
-        require(restored.data.empty(), "差分帧残留数据");
-      } else {
-        consume_game(g, reader);
+      // 还原后沿用完整包的所有检查，归档中没有差分依赖。
+      Packet packet;
+      if (skills_) require(g.changes.header.decode(reader, packet), "批次包头差分校验失败");
+      else packet = reader.get<Packet>();
+      require(packet.frames > 0 && packet.frames <= 2, "差分包帧数错误");
+      raw.assign(reinterpret_cast<const char *>(&packet), sizeof(packet));
+      for (int size : packet.bytes) raw.append(reader.take(size));
+      for (int i = 0; i < packet.frames; ++i) {
+        if (skills_) {
+          Controllers controllers;
+          require(g.changes.controllers.decode(reader, controllers), "技能差分校验失败");
+          raw.append(reinterpret_cast<const char *>(&controllers), sizeof(controllers));
+        }
+        require(g.previous.decode(reader, raw), "差分帧长度、实体数或校验值错误");
       }
-      complete_ &= g.ended();
+      Reader restored{raw};
+      consume_game(g, restored);
+      require(restored.data.empty(), "差分帧残留数据");
     }
-    require(reader.data.empty(), "批次响应末尾存在多余数据");
+  }
+
+  bool consume_indexed(py::bytes payload) {
+    require(expect_reply_ && !complete_ && games_.size() == kSpanCount * kSpanWidth,
+            "没有待确认的满批请求");
+    Reader reader{static_cast<string_view>(payload)};
+    auto index = reader.get<BatchIndex>();
+    std::array<string_view, kSpanCount> spans;
+    for (int i = 0; i < kSpanCount; ++i) spans[i] = reader.take(index.bytes[i]);
+    require(reader.data.empty(), "分段长度未覆盖整批响应");
+    auto unpack = [&](int i) {
+      Reader part{spans[i]};
+      decode(part, i * kSpanWidth, (i + 1) * kSpanWidth);
+      require(part.data.empty(), "分段有多余的原生数据");
+    };
+    // 首次按原顺序绑定全局递增代号。之后各段只访问各自的历史、输入行和差分缓冲。
+    if (!games_.front().gen || static_cast<string_view>(payload).size() <= 32768) {
+      for (int i = 0; i < kSpanCount; ++i) unpack(i);
+    } else {
+      if (!pool_) pool_ = std::make_unique<SpanPool>();
+      pool_->run(unpack);
+    }
     expect_reply_ = false;
+    complete_ = std::all_of(games_.begin(), games_.end(), [](const Game &g) { return g.ended(); });
     return complete_;
+  }
+
+  void encode(string &text, const float *scores, int begin, int end) {
+    for (int i = begin; i < end; ++i) {
+      auto &g = games_[i];
+      if (&g != &games_[0]) text += '\t';
+      g.requested = g.ended() ? 0 : 1;
+      int mask = 0;
+      if (!g.ended()) {
+        for (int o = 0; o < 2; ++o) {
+          auto &side = g.sides[o];
+          const float *pick = scores + 6 * side.lane;
+          require(std::isfinite(pick[4]) && std::isfinite(pick[5]) && std::isfinite(pick[2]),
+                  "门参数或价值异常");
+          select(g, o, pick);
+          if (side.pending.vocab) mask |= 1 << o;
+        }
+      }
+      auto add = [&](auto value) { text += ' '; append(text, value); };
+      add(g.gen); add(g.tick); add(g.requested); add(mask);
+      for (auto &side : g.sides) {
+        auto &p = side.pending;
+        if (p.vocab) { add(p.hand); add(p.id); add(p.x); add(p.y); }
+      }
+    }
   }
 
   string command(const Array<float> &picks) {
     require(!expect_reply_ && !complete_ && picks.ndim() == 2 && picks.shape(0) == 2 * width_ &&
             picks.shape(1) == 6, "没有可用的决策或输出形状不符");
+    const float *scores = picks.data();
     string text = "roll";
-    for (auto &g : games_) {
-      if (&g != &games_[0]) text += '\t';
-      g.requested = g.ended() ? 0 : std::min(stride_, 7200 - g.tick);
-      int mask = 0;
-      if (!g.ended()) {
-        for (int o = 0; o < 2; ++o) {
-          auto &side = g.sides[o];
-          const float *pick = picks.data() + 6 * side.lane;
-          side.base = pick[4];
-          side.slope = pick[5];
-          side.value = pick[2];
-          require(std::isfinite(side.base) && std::isfinite(side.slope) && std::isfinite(side.value),
-                  "门参数或价值异常");
-          select(g, o, pick);
-          if (side.pending.hand >= 0) mask |= 1 << o;
-        }
-      }
-      // 任何出牌都必须在下一决策拍回到宿主核实轮转，然后才能重新编码。
-      int wake = 0;
-      const bool scan = !mask && !g.ended() && windows_ > 1;
-      if (scan) {
-        g.requested = std::min(stride_ * windows_, 7200 - g.tick);
-        for (int j = 1; j * stride_ < g.requested; ++j) {
-          for (int o = 0; o < 2; ++o) {
-            if (may_play(g.sides[o], g.tick + j * stride_)) wake |= 1 << (2 * (j - 1) + o);
-          }
-        }
-      }
-      auto add = [&](auto value) { text += ' '; append(text, value); };
-      add(g.gen); add(g.tick); add(g.requested); add(mask);
-      if (scan) { add(stride_); add(wake); }
-      for (auto &side : g.sides) {
-        auto &p = side.pending;
-        if (p.hand >= 0) { add(p.hand); add(p.id); add(p.x); add(p.y); }
-      }
+    if (pool_) {
+      pool_->run([&](int i) {
+        commands_[i].clear();
+        encode(commands_[i], scores, i * kSpanWidth, (i + 1) * kSpanWidth);
+      });
+      for (const auto &span : commands_) text += span;
+    } else {
+      encode(text, scores, 0, int(games_.size()));
     }
     expect_reply_ = true;
     return text;
+  }
+
+  void expose_opponent_cells(bool both = false) {
+    require(!skills_ && games_.front().gen == 0 && expect_reply_, "只允许在普通对局开局前开启公开敌方落点");
+    reveal_enemy_cells_ = true;
+    reveal_both_ = both;
+  }
+
+  py::list skill_counts() const {
+    require(skills_ && complete_ && !expect_reply_, "技能批次未完成");
+    py::list counts;
+    for (const auto &g : games_)
+      for (int o = 0; o < 2; ++o)
+        counts.append(py::make_tuple(g.casts[o], g.evolved[o][0], g.evolved[o][2], g.unconfirmed[o], g.missed[o]));
+    return counts;
   }
 
   py::list summaries() const {
@@ -556,31 +707,36 @@ class Batch {
     return result;
   }
 
-  py::bytes trace(std::size_t index) const {
+  TraceBuffer trace_buffer(std::size_t index, string header) const {
     require(complete_ && !expect_reply_, "尚未完成全部原生对局");
     const Game &game = games_.at(index);
-    string bytes;
-    {
-      py::gil_scoped_release release;
-      bytes = json_lines(game);
-    }
-    return py::bytes(bytes);
+    py::gil_scoped_release release;
+    return {json_lines(game, std::move(header))};
   }
 
-  py::tuple arrays(bool plays_only) const;
+  py::tuple rows(Rows mode) const;
 };
 
 #include "batch_rows.inc"
 }  // 匿名命名空间
 
 PYBIND11_MODULE(cr_fl16_batch, m) {
+  py::class_<TraceBuffer>(m, "TraceBuffer", py::buffer_protocol())
+      .def_buffer([](TraceBuffer &trace) {
+        return py::buffer_info(trace.bytes.data(), 1, "B", 1,
+                               {static_cast<py::ssize_t>(trace.bytes.size())}, {1}, true);
+      })
+      .def("matches", &TraceBuffer::matches);
   py::class_<Batch>(m, "Batch")
-      .def(py::init<int,int,int,Array<int>,const vector<int>&,const vector<string>&,const vector<int>&,const Array<int>&,
-                    const vector<std::array<int,4>>&,const vector<int>&,Array<std::uint8_t>,Array<int>,
-                    double,double,std::uint64_t>())
-      .def("consume", &Batch::consume, py::arg("payload"), py::arg("delta") = false)
+      .def(py::init<const vector<int>&,const vector<string>&,const vector<int>&,const Array<int>&,
+                    const vector<std::array<int,4>>&,const vector<int>&,Array<int>,Array<int>,Array<int>,
+                    std::uint64_t>())
+      .def("consume_indexed", &Batch::consume_indexed)
       .def("command", &Batch::command)
+      .def("expose_opponent_cells", &Batch::expose_opponent_cells, py::arg("both") = false)
+      .def("skill_counts", &Batch::skill_counts)
       .def("summaries", &Batch::summaries)
-      .def("trace", &Batch::trace)
-      .def("arrays", &Batch::arrays);
+      .def("trace_buffer", &Batch::trace_buffer)
+      .def("all_rows", [](const Batch &batch) { return batch.rows(Rows::All); })
+      .def("learner_rows", [](const Batch &batch) { return batch.rows(Rows::Learner); });
 }

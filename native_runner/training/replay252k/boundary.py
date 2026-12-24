@@ -42,7 +42,7 @@ def identity(args, out, parent_sha, players, cards, target):
     sources.extend(SOURCE.parent.glob("batch_*.inc"))
     sources.append(SOURCE.parent / "batch_host.cpp")
     sources.append(SOURCE.parents[3] / "fl_royale/baseline/native_runner/probe/ppo_packets_v16.h")
-    return dict(version=5, arena_games=volume.ARENA_GAMES, stage="pending_arena", options=options, parent_sha256=parent_sha,
+    return dict(version=6, arena_games=volume.ARENA_GAMES, stage="pending_arena", options=options, parent_sha256=parent_sha,
                 target=target, cards=cards, players={k: v.info["sha256"] for k, v in players.items()},
                 sources={path.name: fingerprint(path) for path in sources},
                 partitions={name: fingerprint(out / (name + ".txt"))

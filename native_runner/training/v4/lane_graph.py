@@ -68,7 +68,7 @@ def objective(policy, x, features, hidden, args):
     tokens = torch.cat((features.scene_state.index_select(0, act)[:, None], features.token_memory), 1)
     decoder = DecoderInputs(tokens, torch.cat((torch.ones_like(mask[:, :1]), mask), 1), features.candidate_memory)
     cards = policy.response_encoder(policy_state, decoder)
-    base = policy._decoder_context(policy.decoder_initial(policy_state), decoder)
+    base = policy._decoder_context(policy.decoder_initial(policy_state), decoder.token_memory, decoder.token_mask)
     idx, cell, delay = x["index"], x["target"], x["delay"]
     candidate_lp = _selected(_log_probs(policy.candidate_logits(base, cards), x["legal"]), idx)
     selected = policy._selected_candidate_memory(cards, idx)

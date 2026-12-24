@@ -33,10 +33,6 @@
 - **完整人机对战（第 1 局）**：点击原版 Battle 按钮弹出「选择对战 AI」→ 选定「2.6 速猪」→ 进入原版战场（`mode=4 subtype=1`）→ 20.0 TPS 满速推进 1889 拍（94.3 秒、360 步 V4 决策），AI 连续注入骷髅兵、戈仑冰人、寒冰精灵、火枪手、野猪骑士、滚木等 `ct=153` 命令并完整物化推塔；人类玩家触控选牌下兵并精确核销圣水预扣（`tick=785`, `tick=822`）；最终 0-3 自然终局并弹出结算对话框。
 - **多局循环与中途退出（第 2 局）**：点击结算弹窗「返回大厅」干净重建离线大厅（`result=1`）→ 再次点击 Battle 无缝开启第 2 局（`generation=2`）→ 对局中途按 Android Back 键弹出「退出本局？」并干净返回大厅（`Battle left generation=2`, `返回离线大厅 result=1`）。
 
-## 本地双边 PPO 训练后端（`native_runner.training.v4.offline_backend_fl16`）
+## 本机离线训练
 
-`fl16_backend()` 是 `--offline-backend 模块:工厂` 契约的真实 16.635.1 实现，返回 `cr-offline-ppo-v1` 身份：`engine_version=16.635.1`、`abi=arm64-v8a`、`engine_sha256=V16.libg_sha256`、`content_sha256=V16.scdb_sha256`、`offline_only=true`、`synchronous_steps=true`、`owners=[0,1]`。它不使用截图/OCR/帧缓冲；普通观测与 rich 快照都由 `ordinary` 内存帧合成。
-
-独立训练包 `com.firstlight.ppo` 通过 ADB 转发到设备本地套接字
-`localabstract:firstlight.ppo.v16`。启动、重复训练和审计见
-[离线 PPO 操作说明](../../docs/ppo-offline-166351.md)。
+[本机 x86_64 引擎](../../native_runner/training/replay252k/x86_arena.py)通过本地 Unix 套接字传递批次。普通观测与 rich 快照来自同拍的原生内存。模型准备见 [预训练说明](../README.zh-CN.md#模型预训练)。归档检查见 [PPO 归档复核](../../docs/ppo-offline-166351.md)。

@@ -7,6 +7,7 @@ import unittest
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
+from unittest.mock import patch
 
 from native_runner.arena import (
     GRID_HEIGHT,
@@ -504,10 +505,88 @@ class BattleEnvironmentTests(unittest.TestCase):
             self.assertEqual(current["row_major"], opening["row_major"])
         self.assertIs(current, opening)
 
+    def test_shared_building_footprints_follow_pending_and_native_changes(self) -> None:
+        from types import SimpleNamespace
+
+        env, native = _make_env()
+        _reset(env)
+
+        def footprints():
+            raw = env.raw_observation
+            return env._occupied_building_footprints(raw, env._rich_context(raw))
+
+        initial = footprints()
+        self.assertEqual(initial, ((), ()))
+        self.assertIs(footprints(), initial)
+        action = SimpleNamespace(action_id="test", target_grid=(8, 10), subcell_offset=(0., 0.))
+        pending = SimpleNamespace(status="queued", effective_card_id=27000000, form_code=0, action=action)
+        env._pending.append(pending)
+        self.assertEqual(footprints()[0][0].source, "pending-building:27000000:test")
+        pending.status = "rejected"
+        self.assertEqual(footprints(), initial)
+        env._pending.clear()
+        self.assertIs(footprints(), initial)
+
+        def deploy(state, _old, _new):
+            state["objects"].append(
+                _troop_object(object_index=501, owner=0, card_id=27000000, x=8500, y=10500)
+            )
+
+        native.step_mutators.extend((deploy, lambda state, *_: state["objects"].pop()))
+        env.step({owner: ActionV1.wait(owner) for owner in (0, 1)})
+        placed = footprints()
+        self.assertEqual(placed[0][0].source, "building:27000000:501")
+        self.assertIs(footprints(), placed)
+        env.step({owner: ActionV1.wait(owner) for owner in (0, 1)})
+        self.assertEqual(footprints(), initial)
+
+    def test_student_slot_cache_tracks_cost_building_collision_and_rotation(self) -> None:
+        env, native = _make_env()
+        deck = (27_000_000, *SEMANTIC_BASELINE_DECK[1:])
+        env.reset(match_config=MatchConfig(deck0=deck, deck1=SEMANTIC_BASELINE_DECK, seed=7))
+
+        def mask():
+            full = env.action_mask(0)
+            current = env.action_mask(0, legal_placements_only=True)
+            self.assertEqual(current.hand_slots, full.hand_slots)
+            self.assertEqual(current.ability_sources, full.ability_sources)
+            self.assertEqual(current.reasons, full.reasons)
+            for slot, legal in enumerate(current.hand_slots):
+                if legal:
+                    self.assertEqual(current.placement_masks[str(slot)], full.placement_masks[str(slot)])
+            return current
+
+        def advance(change):
+            native.step_mutators.append(lambda state, *_: change(state))
+            env.step({owner: ActionV1.wait(owner) for owner in (0, 1)})
+            return mask()
+
+        initial = mask().placement_masks["0"]
+        self.assertTrue(initial["row_major"][10][8])
+        same = advance(lambda state: state["players"][0].update(elixirRaw=55_000))
+        self.assertIs(same.placement_masks["0"], initial)
+        blocked = advance(lambda state: state["objects"].append(
+            _troop_object(object_index=501, owner=0, card_id=27_000_000, x=8500, y=10500)
+        ))
+        self.assertFalse(blocked.placement_masks["0"]["row_major"][10][8])
+        self.assertTrue(advance(lambda state: state["objects"].pop()).placement_masks["0"]["row_major"][10][8])
+        empty = advance(lambda state: state["players"][0].update(elixirRaw=0))
+        self.assertFalse(any(empty.hand_slots))
+        self.assertFalse(empty.placement_masks)
+
+        def rotate(state):
+            state["players"][0]["hand"][0] = _card(0, deck[1], 2, deck_slot=1)
+            state["players"][0]["elixirRaw"] = 60_000
+
+        current = advance(rotate)
+        self.assertEqual(current.placement_masks["0"]["visible_card_id"], deck[1])
+        self.assertEqual(initial["visible_card_id"], deck[0])
+
     def test_destroyed_princess_tower_opens_only_its_live_lane_pocket(self) -> None:
         env, native = _make_env()
         observations, _ = _reset(env)
         opening = observations[0].action_mask.placement_masks["0"]["row_major"]
+        self.assertEqual(env.action_mask(0, legal_placements_only=True).placement_masks["0"]["row_major"], opening)
         self.assertFalse(opening[17][2])
         self.assertFalse(opening[17][13])
 
@@ -528,6 +607,7 @@ class BattleEnvironmentTests(unittest.TestCase):
             {0: ActionV1.wait(0), 1: ActionV1.wait(1)}
         )
         expanded = observations[0].action_mask.placement_masks["0"]["row_major"]
+        self.assertEqual(env.action_mask(0, legal_placements_only=True).placement_masks["0"]["row_major"], expanded)
         self.assertTrue(expanded[17][2])
         self.assertTrue(expanded[17][8])
         self.assertFalse(expanded[17][9])
@@ -834,6 +914,67 @@ class BattleEnvironmentTests(unittest.TestCase):
         env.raw_observation["players"][0]["elixirRaw"] = -1
         with self.assertRaises(BattleEnvError):
             env._deployment_observations((0, 1), terminal)
+
+    def test_battle_evidence_retains_private_receipts_and_defers_full_observation(self) -> None:
+        env, native = _make_env()
+        _reset(env)
+        env._emit_event(tick=env.raw_observation["tick"], event_type="action_rejected", owner=1, card_id=42,
+                        data={"private_to": 1})
+        action = ActionV1.play(owner=0, hand_slot=0, grid=(8, 10), execute_offset_ticks=1,
+                               next_decision_ticks=1, action_id="audited-card")
+
+        def tower_health(observation):
+            return [(t.entity_id, t.owner, t.hitpoints, t.max_hitpoints, t.active) for t in observation.towers]
+
+        with patch.object(env, "_entities", wraps=env._entities) as project:
+            compact, _, _, _, _ = env.step({0: action, 1: ActionV1.wait(1, ticks=1)},
+                                            policy_features_only=True, battle_evidence_only=True)
+            project.assert_not_called()
+            for owner, evidence in compact.items():
+                full = env.observe(owner=owner, policy_features_only=True)
+                self.assertEqual((evidence.tick, evidence.terminal, evidence.truncated),
+                                 (full.tick, full.terminal, full.truncated))
+                receipt_types = {"card_form_command_queued", "action_executed", "action_rejected"}
+                self.assertEqual(evidence.events, tuple(
+                    event for event in full.events if event.owner == owner and event.event_type in receipt_types
+                ))
+                self.assertEqual(tower_health(evidence), tower_health(full))
+                self.assertEqual(env.action_mask(owner), full.action_mask)
+                actor_mask = env.action_mask(owner, legal_placements_only=True)
+                self.assertEqual(actor_mask.hand_slots, full.action_mask.hand_slots)
+                self.assertEqual(actor_mask.ability_sources, full.action_mask.ability_sources)
+                for slot, legal in enumerate(actor_mask.hand_slots):
+                    if legal:
+                        self.assertEqual(actor_mask.placement_masks[str(slot)], full.action_mask.placement_masks[str(slot)])
+                self.assertTrue(full.players and full.entities)
+            project.assert_called_once()
+        self.assertTrue(any(e.event_type == "card_form_command_queued" for e in compact[0].events))
+        self.assertTrue(any(e.event_type == "action_executed" for e in compact[0].events))
+        self.assertFalse(any(e.event_type == "action_rejected" for e in compact[0].events))
+        self.assertTrue(any(e.event_type == "action_rejected" for e in compact[1].events))
+
+        def finalize(state, _before, _after):
+            state.update(ended=True, winner=0)
+
+        native.step_mutators.append(finalize)
+        compact, _, terms, _, _ = env.step({0: ActionV1.wait(0, ticks=1), 1: ActionV1.wait(1, ticks=1)},
+                                           policy_features_only=True, battle_evidence_only=True)
+        self.assertTrue(terms["__all__"])
+        self.assertEqual(compact[0].terminal, env.observe(owner=0, policy_features_only=True).terminal)
+        self.assertEqual(compact[0].terminal.winner, 0)
+
+    def test_plain_wait_fast_path_preserves_receipts_and_deadlines(self) -> None:
+        fast, _ = _make_env()
+        normal, _ = _make_env()
+        _reset(fast)
+        _reset(normal)
+        actions = {i: (ActionV1.wait(i, ticks=1),) for i in (0, 1)}
+        for _ in range(3):
+            current = fast.step(actions, record_trace=False, policy_features_only=True, battle_evidence_only=True)
+            reference = normal.step(actions, record_trace=True, policy_features_only=True, battle_evidence_only=True)
+            self.assertEqual(current, reference)
+            self.assertEqual(fast.raw_observation, normal.raw_observation)
+            self.assertEqual(fast._decision_deadline_native, normal._decision_deadline_native)
 
     def test_five_tick_offset_executes_before_next_policy_observation(self) -> None:
         env, native = _make_env()

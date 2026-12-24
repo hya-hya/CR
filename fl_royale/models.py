@@ -1,4 +1,4 @@
-"""桌面和安卓共用的本地 V4 模型清单。仅接受显式配置的本仓训练产物。"""
+"""桌面和安卓共用的本地 V4 模型清单。按清单校验本地权重。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parent
-REPLAY_IDS = {"replay252k", "hog26_tactics"}
 DEFAULT_CATALOG = ROOT / "config/ai_catalog.json"
 
 
@@ -33,11 +32,11 @@ class LocalModel:
 
     def verify(self) -> None:
         if not self.checkpoint.is_file() or self.checkpoint.suffix != ".pt":
-            raise FileNotFoundError(f"找不到本仓 V4 训练权重 {self.checkpoint}，可用 --checkpoint 指定")
+            raise FileNotFoundError(f"找不到本地模型权重 {self.checkpoint}，可用 --checkpoint 指定")
         if not re.fullmatch(r"[0-9a-f]{64}", self.sha256) or digest(self.checkpoint) != self.sha256:
-            raise ValueError(f"自训权重摘要不匹配，已拒绝加载 {self.checkpoint}")
+            raise ValueError(f"模型权重摘要不匹配，已拒绝加载 {self.checkpoint}")
 
-        if self.id in REPLAY_IDS:
+        if self.id == "hog26_tactics":
             path = self.replay_checkpoint
             if path is None or not path.is_file() or path.suffix != ".pt":
                 raise FileNotFoundError(f"找不到回放模型权重 {path}")
@@ -88,6 +87,9 @@ def read_catalog(path: Path = DEFAULT_CATALOG) -> Catalog:
     models = []
     ids = set()
     for row in rows:
+        if isinstance(row, dict) and row.get("id") == "hog26_tactics":
+            # 速猪只有一份训练权重，旧清单的基础模型不再参与构建。
+            row = dict(row, checkpoint=row.get("replay_checkpoint"), sha256=row.get("replay_sha256"))
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in
                 ("id", "label", "description", "deck", "checkpoint", "sha256")):
             raise ValueError("本地模型缺少有效的标识、名称、描述、卡组、路径或摘要")
@@ -102,7 +104,7 @@ def read_catalog(path: Path = DEFAULT_CATALOG) -> Catalog:
         replay_sha = row.get("replay_sha256")
         if key == "hog26_tactics" and row["deck"] != "hog26":
             raise ValueError("速猪专精必须使用 hog26 卡组")
-        if key in REPLAY_IDS:
+        if key == "hog26_tactics":
             if not isinstance(replay, str) or not replay or not isinstance(replay_sha, str) or not re.fullmatch(
                 r"[0-9a-f]{64}", replay_sha
             ):

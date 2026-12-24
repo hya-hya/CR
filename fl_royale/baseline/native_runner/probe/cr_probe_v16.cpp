@@ -5,6 +5,7 @@
 //   2. 主场景只在游戏主线程读写，独立训练世界按同步屏障独占，JNI 与推理线程只经邮箱交互；
 //   3. 每条 inline hook 均校验 16 字节入口指令指纹，不匹配即拒绝安装。
 
+#include "local_deck_forms.h"
 #include "battle_picker_bridge.h"
 #include "local_card_catalog_v16.inc"
 #include "probe_json.h"
@@ -15,15 +16,9 @@
 #include <elf.h>
 #include <jni.h>
 #include <link.h>
-#include <sys/un.h>
 #include <pthread.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#if defined(FIRSTLIGHT_PPO)
-#include <sys/inotify.h>
-#include <thread>
-#endif
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -169,13 +164,7 @@ constexpr std::uintptr_t kProfileSetTutorialMatchesOffset = 0x00e03fe0;
 constexpr std::uintptr_t kProfileRefreshOffset = 0x00e06fd0;
 constexpr std::uintptr_t kProfileIsTutorialDoneOffset = 0x00e081a8;
 
-constexpr std::int32_t kPlayerCount = 2;
-constexpr std::int32_t kMaxDeckCards = 16;
-constexpr std::int32_t kMaxHandCards = 8;
-constexpr std::int32_t kMaxCycleCards = 16;
-constexpr std::int32_t kMaxObjectComponents = 32;
-constexpr std::int32_t kMaxObservedObjects = 256;
-constexpr std::int32_t kLiveCommandAgeTicks = 20;
+#include "battle_memory_v16.h"
 constexpr std::size_t kObservationBufferBytes = 512 * 1024;
 constexpr const char *kLocalDeckPath = "/data/data/" FIRSTLIGHT_PACKAGE_NAME "/files/firstlight-decks-v16.bin";
 constexpr const char *kLocalDeckTmpPath = "/data/data/" FIRSTLIGHT_PACKAGE_NAME "/files/firstlight-decks-v16.tmp";
@@ -184,176 +173,6 @@ constexpr std::uint64_t kLocalDeckMagic = 0x3144434c46313636ULL;
 // ============================================================================
 // 2. 底层工具：内存安全读、/proc/self/maps 缓存、Inline Hook、Build ID
 // ============================================================================
-
-struct LibgString {
-  std::int32_t cached_unicode_length = -1;
-  std::int32_t byte_length = 0;
-  union {
-    char inline_bytes[8];
-    const char *pointer;
-  } storage = {};
-};
-static_assert(sizeof(LibgString) == 16);
-
-struct NativeVectorView {
-  void *data = nullptr;
-  std::int32_t capacity = 0;
-  std::int32_t count = 0;
-};
-
-struct NativeCardSelection {
-  void *card_data = nullptr;
-  void *secondary_data = nullptr;
-  std::uint32_t packed = 0;
-  std::uint32_t padding = 0;
-};
-static_assert(sizeof(NativeCardSelection) == 24);
-
-struct ReadableRange {
-  std::uintptr_t start = 0;
-  std::uintptr_t end = 0;
-};
-
-#if defined(FIRSTLIGHT_PPO)
-// 同步推进期间各槽只读同一版映射，未命中仍走加锁刷新。
-thread_local const std::vector<ReadableRange> *g_training_ranges = nullptr;
-#endif
-std::mutex g_maps_mutex;
-std::vector<ReadableRange> g_readable_ranges;
-std::int64_t g_maps_refreshed_ns = 0;
-
-std::int64_t monotonic_now_ns() {
-  timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + static_cast<std::int64_t>(ts.tv_nsec);
-}
-
-void refresh_readable_ranges_locked() {
-  g_readable_ranges.clear();
-  FILE *maps = std::fopen("/proc/self/maps", "r");
-  if (!maps) return;
-#if defined(FIRSTLIGHT_PPO)
-  // 增大映射文件的读取缓冲区，避免重复的小块系统调用。
-  char io_buffer[32768];
-  std::setvbuf(maps, io_buffer, _IOFBF, sizeof(io_buffer));
-#endif
-  char line[512]{};
-  while (std::fgets(line, sizeof(line), maps)) {
-    unsigned long long start = 0, end = 0;
-#if defined(FIRSTLIGHT_PPO)
-    const char *limit = line + std::strlen(line);
-    const auto first = std::from_chars(line, limit, start, 16);
-    if (first.ec != std::errc() || first.ptr >= limit || *first.ptr != '-') continue;
-    const auto second = std::from_chars(first.ptr + 1, limit, end, 16);
-    if (second.ec == std::errc() && limit - second.ptr >= 2 && second.ptr[0] == ' ' && second.ptr[1] == 'r') {
-#else
-    char perms[8]{};
-    if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) == 3 && perms[0] == 'r') {
-#endif
-      const auto s = static_cast<std::uintptr_t>(start);
-      const auto e = static_cast<std::uintptr_t>(end);
-      if (!g_readable_ranges.empty() && g_readable_ranges.back().end == s) {
-        g_readable_ranges.back().end = e;
-      } else {
-        g_readable_ranges.push_back({s, e});
-      }
-    }
-  }
-  std::fclose(maps);
-  g_maps_refreshed_ns = monotonic_now_ns();
-}
-
-bool range_in_cache(std::uintptr_t begin, std::uintptr_t end, const std::vector<ReadableRange> &ranges) {
-  auto it = std::upper_bound(ranges.begin(), ranges.end(), begin,
-                             [](std::uintptr_t value, const ReadableRange &r) { return value < r.start; });
-  if (it == ranges.begin()) return false;
-  --it;
-  return begin >= it->start && end <= it->end;
-}
-
-bool process_range_is_readable(const void *address, std::size_t size) {
-  if (!address || size == 0) return false;
-  const auto begin = reinterpret_cast<std::uintptr_t>(address);
-  if (begin < 0x10000u || begin > UINTPTR_MAX - size) return false;
-  const auto end = begin + size;
-#if defined(FIRSTLIGHT_PPO)
-  if (g_training_ranges) {
-    // 仅缓存下标。每次都用本次推进的映射重新核对边界，换批或堆扩容后不会沿用旧地址。
-    thread_local std::size_t hints[64]{};
-    auto &index = hints[(begin >> 14) & 63];
-    const auto &ranges = *g_training_ranges;
-    if (index < ranges.size() && begin >= ranges[index].start && end <= ranges[index].end) return true;
-    auto it = std::upper_bound(ranges.begin(), ranges.end(), begin,
-                               [](std::uintptr_t value, const ReadableRange &r) { return value < r.start; });
-    if (it != ranges.begin() && end <= (--it)->end) {
-      index = static_cast<std::size_t>(it - ranges.begin());
-      return true;
-    }
-  }
-#endif
-  std::lock_guard<std::mutex> lock(g_maps_mutex);
-  const auto now = monotonic_now_ns();
-  if (g_maps_refreshed_ns != 0 && now - g_maps_refreshed_ns < 150000000LL) {
-    if (range_in_cache(begin, end, g_readable_ranges)) return true;
-  }
-  // 未命中或超时时立即刷新，避免新堆分配被误判不可读
-  refresh_readable_ranges_locked();
-  return range_in_cache(begin, end, g_readable_ranges);
-}
-
-template <typename T> T read_field(const void *object, std::size_t offset) {
-  T value{};
-  std::memcpy(&value, static_cast<const std::uint8_t *>(object) + offset, sizeof(T));
-  return value;
-}
-
-template <typename T> void write_field(void *object, std::size_t offset, const T &value) {
-  std::memcpy(static_cast<std::uint8_t *>(object) + offset, &value, sizeof(T));
-}
-
-bool read_native_vector(const void *owner, std::size_t offset, std::int32_t max_count, NativeVectorView *out) {
-  if (!owner || !out || !process_range_is_readable(static_cast<const std::uint8_t *>(owner) + offset, 16)) {
-    return false;
-  }
-  NativeVectorView view;
-  view.data = read_field<void *>(owner, offset);
-  view.capacity = read_field<std::int32_t>(owner, offset + 8);
-  view.count = read_field<std::int32_t>(owner, offset + 12);
-  if (view.count < 0 || view.capacity < view.count || view.capacity > max_count) return false;
-  if (view.count > 0 && !view.data) return false;
-  *out = view;
-  return true;
-}
-
-bool initialize_libg_string(const char *text, LibgString *out) {
-  if (!text || !out) return false;
-  const std::size_t len = std::strlen(text);
-  if (len > static_cast<std::size_t>(INT32_MAX)) return false;
-  *out = {};
-  out->cached_unicode_length = -1;
-  out->byte_length = static_cast<std::int32_t>(len);
-  if (len < sizeof(out->storage.inline_bytes)) {
-    std::memcpy(out->storage.inline_bytes, text, len);
-    out->storage.inline_bytes[len] = '\0';
-  } else {
-    out->storage.pointer = text;
-  }
-  return true;
-}
-
-bool read_bounded_libg_string_utf8(const void *str_obj, char *out, std::size_t out_size, std::size_t *len_out) {
-  if (!str_obj || !out || out_size < 2 || !len_out || !process_range_is_readable(str_obj, sizeof(LibgString))) {
-    return false;
-  }
-  const std::int32_t len = read_field<std::int32_t>(str_obj, 4);
-  if (len <= 0 || len > 128 || static_cast<std::size_t>(len) >= out_size) return false;
-  const char *data = (len < 8) ? (static_cast<const char *>(str_obj) + 8) : read_field<const char *>(str_obj, 8);
-  if (!process_range_is_readable(data, static_cast<std::size_t>(len))) return false;
-  std::memcpy(out, data, static_cast<std::size_t>(len));
-  out[len] = '\0';
-  *len_out = static_cast<std::size_t>(len);
-  return true;
-}
 
 bool mprotect_range(void *address, std::size_t length, int prot) {
   const long page_size = sysconf(_SC_PAGESIZE);
@@ -571,23 +390,6 @@ struct LocalFrame {
   std::string json;
 };
 
-struct LocalCommand {
-  std::uint64_t generation = 0;
-  int observed = -1;
-  int due = -1;
-  int hand = -1;
-  int owner = 1;
-  int expected_card = 0;
-  int x = 0;
-  int y = 0;
-  int object_index = 0;
-  int secondary_index = 0;
-  bool ability = false;
-  bool complete = false;
-  std::atomic<bool> cancelled{false};
-  std::string result;
-};
-
 std::mutex g_local_mutex;
 std::condition_variable g_local_cv;
 std::deque<LocalFrame> g_local_frames;
@@ -599,10 +401,6 @@ std::atomic<bool> g_battle_running{false};
 std::atomic<bool> g_home_requested{false};
 std::atomic<bool> g_foreground{true};
 std::atomic<int> g_terminal_tick{-1};
-#if defined(FIRSTLIGHT_PPO)
-// 与离线人机的场景和命令队列完全隔离，只在游戏线程创建、推进和销毁。
-thread_local void *g_training_manager = nullptr;
-#endif
 
 std::string g_boot_fixture;
 std::string g_pending_fixture;
@@ -656,21 +454,16 @@ bool inspect_content_runtime() {
   if (!process_range_is_readable(root, 0x28)) return false;
   void *ctx = read_field<void *>(root, 0x20);
   if (!process_range_is_readable(ctx, kContentPostProcessReadyOffset + 1)) return false;
+  static bool logged = false;
+  if (!logged) {
+    LOGI("内容上下文映射已核验 rootTagged=%d ctxTagged=%d",
+         (reinterpret_cast<std::uintptr_t>(root) >> 56) != 0, (reinterpret_cast<std::uintptr_t>(ctx) >> 56) != 0);
+    logged = true;
+  }
   return read_field<std::uint8_t>(ctx, kContentPostProcessReadyOffset) == 1;
 }
 
-void *parse_json_text(const char *text) {
-  if (!g_json_parse || !text) return nullptr;
-  LibgString s;
-  if (!initialize_libg_string(text, &s) || s.byte_length < 2) return nullptr;
-  return g_json_parse(&s, nullptr, 100);
-}
-
-void release_json_object(void *obj) {
-  if (!obj) return;
-  auto **vt = read_field<void **>(obj, 0);
-  if (vt && vt[1]) reinterpret_cast<void (*)(void *)>(vt[1])(obj);
-}
+#include "battle_json_v16.h"
 
 void *lookup_json_member(void *json_obj, const char *key) {
   if (!json_obj || !key || !g_json_member_find) return nullptr;
@@ -947,26 +740,23 @@ std::string current_local_deck_json() {
     for (std::size_t k = 0; k < len; ++k) {
       if (name[k] == '"' || name[k] == '\\' || static_cast<unsigned char>(name[k]) < 32) return {};
     }
-    int form = form_arr ? form_arr[slot] : 0;
-    // 若首帧 form_arr 未就绪，按原生特槽规则兜底（槽0觉醒、槽1英雄、槽2灵活）
-    if (!form_arr) {
-      if (slot == 0 && (availability & 1)) form = 1;
-      else if (slot == 1 && (availability & 2)) form = 2;
-      else if (slot == 2) form = (availability & 1) ? 1 : ((availability & 2) ? 2 : 0);
-    }
-    const int enabled = ((form == 1 && (availability & 1)) || (form == 2 && (availability & 2))) ? form : 0;
+    // 保存区可以在第三槽存 FlexSlot(5)，而不是实际装备的 1 或 2。
+    const int stored_form = form_arr ? form_arr[slot] : slot == 0 ? 1 : slot == 1 ? 2 : slot == 2 ? 5 : 0;
+    const int enabled = firstlight::equipped_local_form(slot, availability, stored_form);
     if (slot) {
       cards += ",";
       forms += ",";
       active += ",";
       names += ",";
-      choices += ",";
     }
     cards += std::to_string(ids[slot]);
     forms += std::to_string(availability);
     active += std::to_string(enabled);
     names += "\"" + std::string(name) + "\"";
-    choices += "\"" + std::string(name) + "\":" + std::to_string(form == 2 ? 2 : 1);
+    if (enabled) {
+      if (choices.size() > 1) choices += ",";
+      choices += "\"" + std::string(name) + "\":" + std::to_string(enabled);
+    }
   }
   int tower_id = 159000000;
   if (read_field<int>(deck, 0x15c) >= 1) {
@@ -1121,155 +911,7 @@ bool start_cold_home_scene(void *parsed, void *ctx_a, void *ctx_b) {
 // 6. 战斗内状态读取、观测 JSON 编码与 AI 动作注入
 // ============================================================================
 
-struct PlayerStateView {
-  void *player = nullptr;
-  void *identity = nullptr;
-  void *deck = nullptr;
-  std::uint32_t account_id_high = 0;
-  std::uint32_t account_id_low = 0;
-  std::int32_t elixir_raw = 0;
-  std::int32_t crowns_raw = 0;
-  NativeVectorView deck_slots;
-  NativeVectorView hand;
-  NativeVectorView cycle;
-};
-
-struct CardStateView {
-  std::int32_t deck_slot = -1;
-  void *battle_deck_slot = nullptr;
-  void *card_data = nullptr;
-  std::int32_t card_id = 0;
-  std::int32_t command_card_id = 0;
-  std::uint32_t card_parameter = 0;
-  std::int32_t cost = -1;
-  bool selection_valid = false;
-};
-
-struct BattleResultView {
-  bool finalized = false;
-  std::int32_t world_result_raw = -1;
-  std::int32_t crowns_raw[kPlayerCount] = {};
-};
-
-bool read_hitpoints_and_shield(const void *obj, std::int32_t *hp, std::int32_t *max_hp,
-                               bool *has_shield, std::int32_t *shield, std::int32_t *max_shield) {
-  if (!obj || !hp || !max_hp) return false;
-  if (has_shield) *has_shield = false;
-  auto **comps = read_field<void **>(obj, 0x18);
-  const std::int32_t cap = read_field<std::int32_t>(obj, 0x20);
-  const std::int32_t cnt = read_field<std::int32_t>(obj, 0x24);
-  if (cnt <= 2 || cap < cnt || cap > kMaxObjectComponents || !process_range_is_readable(comps, 3 * sizeof(void *))) {
-    return false;
-  }
-  void *c2 = comps[2];
-  if (!process_range_is_readable(c2, 0x30) || read_field<const void *>(c2, 0x08) != obj) return false;
-  *hp = read_field<std::int32_t>(c2, 0x10);
-  *max_hp = read_field<std::int32_t>(c2, 0x14);
-  if (has_shield && shield && max_shield) {
-    const std::int32_t sh = read_field<std::int32_t>(c2, 0x28);
-    const std::int32_t msh = read_field<std::int32_t>(c2, 0x2c);
-    if (msh > 0 && sh >= 0 && sh <= msh) {
-      *has_shield = true;
-      *shield = sh;
-      *max_shield = msh;
-    }
-  }
-  return *max_hp >= 0;
-}
-
-bool read_player_state(void *world, std::int32_t owner, PlayerStateView *out) {
-  if (!world || !out || owner < 0 || owner >= kPlayerCount || !process_range_is_readable(world, 0x100)) return false;
-  out->player = read_field<void *>(world, 0xe0 + static_cast<std::size_t>(owner) * 8);
-  out->identity = read_field<void *>(world, 0x30 + static_cast<std::size_t>(owner) * 8);
-  out->deck = read_field<void *>(world, 0x88 + static_cast<std::size_t>(owner) * 8);
-  if (!process_range_is_readable(out->player, 0x300) || !process_range_is_readable(out->identity, 8) ||
-      !process_range_is_readable(out->deck, 0x30)) {
-    return false;
-  }
-  out->account_id_high = read_field<std::uint32_t>(out->identity, 0x00);
-  out->account_id_low = read_field<std::uint32_t>(out->identity, 0x04);
-  out->elixir_raw = read_field<std::int32_t>(out->player, 0x2f8);
-  out->crowns_raw = 0;
-  // 16.635.1 实锤（0x01094d2c / crx_engine/env.py）：hand=+0x210, cycle=+0x220
-  return read_native_vector(out->deck, 0x20, kMaxDeckCards, &out->deck_slots) &&
-         read_native_vector(out->player, 0x210, kMaxHandCards, &out->hand) &&
-         read_native_vector(out->player, 0x220, kMaxCycleCards, &out->cycle);
-}
-
-bool read_card_state(const PlayerStateView &player, std::int32_t deck_slot, bool build_selection, CardStateView *out) {
-  if (!out || deck_slot < 0 || deck_slot >= player.deck_slots.count || !player.deck_slots.data) return false;
-  auto **slots = static_cast<void **>(player.deck_slots.data);
-  if (!process_range_is_readable(slots + deck_slot, sizeof(void *))) return false;
-  void *slot_obj = slots[deck_slot];
-  if (!process_range_is_readable(slot_obj, 0x20)) return false;
-  void *card_data = read_field<void *>(slot_obj, 0x10);
-  if (!process_range_is_readable(card_data, 0x44)) return false;
-  out->deck_slot = deck_slot;
-  out->battle_deck_slot = slot_obj;
-  out->card_data = card_data;
-  out->card_id = read_field<std::int32_t>(card_data, 0x40);
-  out->command_card_id = out->card_id;
-  out->selection_valid = false;
-  if (!build_selection) return true;
-  if (!g_card_selection_build) return false;
-
-  NativeCardSelection sel{};
-  cr_call_card_selection_build(slot_obj, player.player, 0, &sel, g_card_selection_build);
-  const std::int32_t encoded_slot = static_cast<std::int32_t>((sel.packed >> 22) & 0x3fu) - 1;
-  if (sel.card_data != card_data || encoded_slot != deck_slot) return false;
-  const std::int32_t form_code = static_cast<std::int32_t>(sel.packed & 0x0fu);
-  if (form_code == 0 && sel.secondary_data && process_range_is_readable(sel.secondary_data, 0x44)) {
-    const std::int32_t sec_id = read_field<std::int32_t>(sel.secondary_data, 0x40);
-    if (sec_id > 0) out->command_card_id = sec_id;
-  }
-  out->card_parameter = sel.packed;
-  out->cost = static_cast<std::int32_t>(sel.packed >> 28);
-  out->selection_valid = true;
-  return true;
-}
-
-bool read_battle_result(void *world, BattleResultView *out) {
-  if (!world || !out || !process_range_is_readable(world, 0x1f0)) return false;
-  void *p0 = read_field<void *>(world, 0xe0);
-  void *p1 = read_field<void *>(world, 0xe8);
-  if (!process_range_is_readable(p0, 0x18) || !p1) return false;
-  void *om = read_field<void *>(p0, 0x10);
-  NativeVectorView objs;
-  if (!read_native_vector(om, 0x08, 100000, &objs)) return false;
-
-  constexpr std::int32_t kKingX = 9000, kLeftX = 3500, kRightX = 14500;
-  constexpr std::int32_t kKingY[2] = {3000, 29000};
-  constexpr std::int32_t kPrincY[2] = {6500, 25500};
-  bool king_alive[2]{}, left_alive[2]{}, right_alive[2]{};
-  int recognized = 0;
-  auto **items = static_cast<void **>(objs.data);
-  for (int i = 0; i < objs.count; ++i) {
-    void *o = items[i];
-    if (!process_range_is_readable(o, 0xb0) || read_field<std::int32_t>(o, 0xac) != -1) continue;
-    const int owner = read_field<std::int32_t>(o, 0x78);
-    if (owner < 0 || owner >= 2) continue;
-    const int x = read_field<std::int32_t>(o, 0x7c);
-    const int y = read_field<std::int32_t>(o, 0x80);
-    std::int32_t hp = 0, max_hp = 0;
-    if (!read_hitpoints_and_shield(o, &hp, &max_hp, nullptr, nullptr, nullptr)) continue;
-    bool *flag = nullptr;
-    if (x == kKingX && y == kKingY[owner]) flag = &king_alive[owner];
-    else if (x == kLeftX && y == kPrincY[owner]) flag = &left_alive[owner];
-    else if (x == kRightX && y == kPrincY[owner]) flag = &right_alive[owner];
-    if (flag) {
-      ++recognized;
-      *flag = (hp > 0);
-    }
-  }
-  if (recognized == 0) return false;
-  out->finalized = read_field<std::uint8_t>(world, 0x1e0) != 0;
-  out->world_result_raw = read_field<std::int32_t>(world, 0x1b8);
-  for (int o = 0; o < 2; ++o) {
-    const int opp = 1 - o;
-    out->crowns_raw[o] = !king_alive[opp] ? 3 : (static_cast<int>(!left_alive[opp]) + static_cast<int>(!right_alive[opp]));
-  }
-  return true;
-}
+#include "battle_actions_v16.h"
 
 // 仅读取引擎加载后的原始等级和塔血，便于核对收藏与对战的等级口径。
 void log_initial_levels(void *manager) {
@@ -1301,301 +943,9 @@ void log_initial_levels(void *manager) {
   }
 }
 
-#if defined(FIRSTLIGHT_PPO)
 #include "ppo_ability_v16.h"
-#endif
 
-bool build_ordinary_frame_json(void *manager, std::uint64_t generation, std::int32_t tick, char *buf, std::size_t cap) {
-  if (!manager || !buf || cap < 4096) return false;
-  void *world = read_field<void *>(manager, 0xa8);
-  void *p0 = process_range_is_readable(world, 0xf0) ? read_field<void *>(world, 0xe0) : nullptr;
-  void *om = process_range_is_readable(p0, 0x18) ? read_field<void *>(p0, 0x10) : nullptr;
-  NativeVectorView obj_vec;
-  if (!read_native_vector(om, 0x08, 100000, &obj_vec)) return false;
-
-  BattleResultView result;
-  if (!read_battle_result(world, &result)) return false;
-
-  void *queue = read_field<void *>(manager, 0x38);
-  const int queued = process_range_is_readable(queue, 0x18) ? read_field<int>(queue, 0x14) : -1;
-  char world_result_json[32] = "null";
-  char winner_json[32] = "null";
-  if (result.finalized) {
-    std::snprintf(world_result_json, sizeof(world_result_json), "%d", result.world_result_raw);
-    if (result.world_result_raw == 0 || result.world_result_raw == 1) {
-      std::snprintf(winner_json, sizeof(winner_json), "%d", result.world_result_raw);
-    }
-  }
-
-  std::size_t used = 0;
-  JsonWriter json(buf, cap, used);
-  // 外层包：不附带 rich，使端上 mobile_fair.py 自动走本仓自训模型一致的 rich_synth 路径
-  if (!json.append("{\"ok\":true,\"schema\":\"native-normal-tick-capture.v1\",\"atomic\":true,"
-                   "\"source\":\"normal-player-v16\",\"maxObjects\":%d,"
-                   "\"generation\":%llu,\"tick\":%d,\"ordinary\":{"
-                   "\"ok\":true,\"generation\":%llu,\"stateEpoch\":%llu,"
-                   "\"tick\":%d,\"steps\":%d,\"ended\":%s,\"finalized\":%s,"
-                   "\"worldResult\":%s,\"worldResultRaw\":%d,\"winner\":%s,"
-                   "\"crownsRaw\":[%d,%d],\"snapshotHandles\":0,"
-                   "\"count\":%d,\"queuedCommands\":%d,\"players\":[",
-                   kMaxObservedObjects, static_cast<unsigned long long>(generation), tick,
-                   static_cast<unsigned long long>(generation), static_cast<unsigned long long>(generation), tick, tick,
-                   result.finalized ? "true" : "false", result.finalized ? "true" : "false", world_result_json,
-                   result.world_result_raw, winner_json, result.crowns_raw[0], result.crowns_raw[1], obj_vec.count,
-                   queued)) {
-    return false;
-  }
-
-  for (int owner = 0; owner < kPlayerCount; ++owner) {
-    PlayerStateView ps;
-    if (!read_player_state(world, owner, &ps)) return false;
-    ps.crowns_raw = result.crowns_raw[owner];
-    const std::uint64_t acct = (static_cast<std::uint64_t>(ps.account_id_high) << 32) | ps.account_id_low;
-    if (!json.append("%s{\"owner\":%d,\"accountId\":%llu,\"accountIdHigh\":%u,"
-                     "\"accountIdLow\":%u,\"elixirRaw\":%d,\"elixir\":%.4f,"
-                     "\"crownsRaw\":%d,\"hand\":[",
-                     owner == 0 ? "" : ",", owner, static_cast<unsigned long long>(acct), ps.account_id_high,
-                     ps.account_id_low, ps.elixir_raw, static_cast<double>(ps.elixir_raw) / 10000.0, ps.crowns_raw)) {
-      return false;
-    }
-
-    const auto *hand_slots = static_cast<const std::int32_t *>(ps.hand.data);
-    int emitted = 0;
-    for (int hi = 0; hi < ps.hand.count; ++hi) {
-      if (hand_slots[hi] < 0) continue;
-      CardStateView card;
-      const bool sel_ok = read_card_state(ps, hand_slots[hi], true, &card);
-      if (!sel_ok && !read_card_state(ps, hand_slots[hi], false, &card)) return false;
-      const bool ok = sel_ok ? json.append("%s{\"handIndex\":%d,\"deckSlot\":%d,\"cardId\":%d,"
-                                           "\"commandCardId\":%d,\"cardParameter\":%u,\"cost\":%d}",
-                                           emitted == 0 ? "" : ",", hi, card.deck_slot, card.card_id,
-                                           card.command_card_id, card.card_parameter, card.cost)
-                             : json.append("%s{\"handIndex\":%d,\"deckSlot\":%d,\"cardId\":%d,"
-                                           "\"cardParameter\":null,\"cost\":null}",
-                                           emitted == 0 ? "" : ",", hi, card.deck_slot, card.card_id);
-      if (!ok) return false;
-      ++emitted;
-    }
-
-    if (!json.append("],\"cycle\":[")) return false;
-    const auto *cycle_slots = static_cast<const std::int32_t *>(ps.cycle.data);
-    for (int ci = 0; ci < ps.cycle.count; ++ci) {
-      CardStateView card;
-      if (!read_card_state(ps, cycle_slots[ci], false, &card)) return false;
-      if (!json.append("%s{\"cycleIndex\":%d,\"deckSlot\":%d,\"cardId\":%d}", ci == 0 ? "" : ",", ci, card.deck_slot,
-                       card.card_id)) {
-        return false;
-      }
-    }
-
-    if (!json.append("],\"nextCard\":")) return false;
-    if (ps.cycle.count == 0) {
-      if (!json.append("null")) return false;
-    } else {
-      CardStateView nc;
-      if (!read_card_state(ps, cycle_slots[0], false, &nc)) return false;
-      if (!json.append("{\"deckSlot\":%d,\"cardId\":%d}", nc.deck_slot, nc.card_id)) return false;
-    }
-
-    if (!json.append(",\"deck\":[")) return false;
-    for (int ds = 0; ds < ps.deck_slots.count; ++ds) {
-      CardStateView card;
-      const bool sel_ok = read_card_state(ps, ds, true, &card);
-      if (!sel_ok && !read_card_state(ps, ds, false, &card)) return false;
-      if (!json.append("%s{\"deckSlot\":%d,\"cardId\":%d,\"commandCardId\":%d,\"cardParameter\":%u,\"cost\":%d,\"levelIndex\":%d}",
-                       ds == 0 ? "" : ",", card.deck_slot, card.card_id, card.command_card_id, card.card_parameter,
-                       sel_ok ? card.cost : 0, read_field<int>(card.battle_deck_slot, 0x18))) {
-        return false;
-      }
-    }
-    if (!json.end_array()) return false;
-#if defined(FIRSTLIGHT_PPO)
-    if (manager == g_training_manager) {
-      char abilities[4096]{};
-      std::size_t length = 0;
-      JsonWriter writer(abilities, sizeof(abilities), length);
-      const bool valid = training_abilities(writer, ps, owner, obj_vec);
-      if (!json.raw("abilityRuntime", valid ? abilities : "null")) return false;
-    }
-#endif
-    if (!json.end_object()) return false;
-  }
-
-  if (!json.append("],\"objects\":[")) return false;
-  auto **objects = static_cast<void **>(obj_vec.data);
-  const int limit = std::min(obj_vec.count, kMaxObservedObjects);
-  bool truncated = obj_vec.count > kMaxObservedObjects;
-  int returned = 0;
-  for (int i = 0; i < limit; ++i) {
-    void *obj = objects[i];
-    if (!obj) {
-      if (!json.append("%s{\"slot\":%d,\"null\":true}", returned == 0 ? "" : ",", i)) {
-        truncated = true;
-        break;
-      }
-      ++returned;
-      continue;
-    }
-    if (!process_range_is_readable(obj, 0xb0)) return false;
-    const std::uint32_t oid = read_field<std::uint32_t>(obj, 0x08);
-    if (oid == 0) {
-      if (!json.append("%s{\"slot\":%d,\"null\":true}", returned == 0 ? "" : ",", i)) return false;
-      ++returned;
-      continue;
-    }
-    const std::int32_t owner = read_field<std::int32_t>(obj, 0x78);
-    const std::int32_t x = read_field<std::int32_t>(obj, 0x7c);
-    const std::int32_t y = read_field<std::int32_t>(obj, 0x80);
-    const std::int32_t tx = read_field<std::int32_t>(obj, 0x84);
-    const std::int32_t ty = read_field<std::int32_t>(obj, 0x88);
-    const std::int32_t obj_idx = read_field<std::int32_t>(obj, 0x94);
-    const std::int32_t sec_idx = read_field<std::int32_t>(obj, 0x98);
-    const std::int32_t card_id = read_field<std::int32_t>(obj, 0xac);
-    std::uint32_t data_gid = 0;
-    void *logic_data = read_field<void *>(obj, 0x48);
-    if (process_range_is_readable(logic_data, 0x44)) {
-      data_gid = read_field<std::uint32_t>(logic_data, 0x40);
-    }
-    std::int32_t hp = 0, max_hp = 0, sh = 0, max_sh = 0;
-    bool has_sh = false;
-    const bool has_hp = read_hitpoints_and_shield(obj, &hp, &max_hp, &has_sh, &sh, &max_sh);
-
-    char item[512]{};
-    int w = 0;
-    if (has_hp && has_sh) {
-      w = std::snprintf(item, sizeof(item),
-                        "%s{\"slot\":%d,\"nativeObjectId\":%u,\"owner\":%d,\"cardId\":%d,\"dataGlobalId\":%u,"
-                        "\"x\":%d,\"y\":%d,\"targetX\":%d,\"targetY\":%d,\"objectIndex\":%d,\"secondaryIndex\":%d,"
-                        "\"hp\":%d,\"maxHp\":%d,\"shield\":%d,\"maxShield\":%d}",
-                        returned == 0 ? "" : ",", i, oid, owner, card_id, data_gid, x, y, tx, ty, obj_idx, sec_idx, hp,
-                        max_hp, sh, max_sh);
-    } else if (has_hp) {
-      w = std::snprintf(item, sizeof(item),
-                        "%s{\"slot\":%d,\"nativeObjectId\":%u,\"owner\":%d,\"cardId\":%d,\"dataGlobalId\":%u,"
-                        "\"x\":%d,\"y\":%d,\"targetX\":%d,\"targetY\":%d,\"objectIndex\":%d,\"secondaryIndex\":%d,"
-                        "\"hp\":%d,\"maxHp\":%d}",
-                        returned == 0 ? "" : ",", i, oid, owner, card_id, data_gid, x, y, tx, ty, obj_idx, sec_idx, hp,
-                        max_hp);
-    } else {
-      w = std::snprintf(item, sizeof(item),
-                        "%s{\"slot\":%d,\"nativeObjectId\":%u,\"owner\":%d,\"cardId\":%d,\"dataGlobalId\":%u,"
-                        "\"x\":%d,\"y\":%d,\"targetX\":%d,\"targetY\":%d,\"objectIndex\":%d,\"secondaryIndex\":%d,"
-                        "\"hp\":null,\"maxHp\":null}",
-                        returned == 0 ? "" : ",", i, oid, owner, card_id, data_gid, x, y, tx, ty, obj_idx, sec_idx);
-    }
-    if (w < 0 || static_cast<std::size_t>(w) >= sizeof(item) || used + static_cast<std::size_t>(w) + 128 >= cap) {
-      truncated = true;
-      break;
-    }
-    std::memcpy(buf + used, item, static_cast<std::size_t>(w));
-    used += static_cast<std::size_t>(w);
-    buf[used] = '\0';
-    ++returned;
-  }
-  return json.append("],\"returned\":%d,\"truncated\":%s}}", returned, truncated ? "true" : "false") && !truncated;
-}
-
-bool inject_logic_command(void *manager, const char *cmd_json) {
-  if (!manager || !cmd_json || !g_cmd_parse || !g_cmd_append) return false;
-  void *queue = read_field<void *>(manager, 0x38);
-  void *cmd_ctx = read_field<void *>(manager, kManagerCommandContextOffset);
-  if (!queue || !cmd_ctx) return false;
-  void *jobj = parse_json_text(cmd_json);
-  if (!jobj) {
-    LOGE("命令 JSON 解析失败");
-    return false;
-  }
-  void *cmd = nullptr;
-  cr_call_logic_command_parse(jobj, cmd_ctx, &cmd, g_cmd_parse);
-  release_json_object(jobj);
-  if (!cmd) {
-    LOGE("LogicCommandParse 拒绝命令 json=%s", cmd_json);
-    return false;
-  }
-  g_cmd_append(queue, &cmd);
-  return true;
-}
-
-bool find_champion_oid_for_owner(void *manager, int owner, int obj_idx, int sec_idx, std::uint32_t *oid_out) {
-  void *world = read_field<void *>(manager, 0xa8);
-  void *p0 = process_range_is_readable(world, 0xf0) ? read_field<void *>(world, 0xe0) : nullptr;
-  void *om = process_range_is_readable(p0, 0x18) ? read_field<void *>(p0, 0x10) : nullptr;
-  NativeVectorView objs;
-  if (!read_native_vector(om, 0x08, 100000, &objs)) return false;
-  auto **items = static_cast<void **>(objs.data);
-  for (int i = 0; i < objs.count; ++i) {
-    void *o = items[i];
-    if (!process_range_is_readable(o, 0xb0)) continue;
-    if (read_field<int>(o, 0x78) != owner) continue;
-    // FAIR 用 (owner,-2,nativeObjectId) 标识实体，旧调用方仍可传两级索引。
-    if (obj_idx == -2 ? read_field<std::uint32_t>(o, 0x08) == static_cast<std::uint32_t>(sec_idx)
-                      : (obj_idx >= 0 && read_field<int>(o, 0x94) == obj_idx && read_field<int>(o, 0x98) == sec_idx)) {
-      *oid_out = read_field<std::uint32_t>(o, 0x08);
-      return *oid_out != 0;
-    }
-  }
-  return false;
-}
-
-std::string submit_local_command(void *manager, int tick, const LocalCommand &req, bool active) {
-  char receipt[512]{}, cmd_json[512]{};
-  const int due = std::max(req.due, tick + 1);
-  bool ok = active && !req.cancelled.load() &&
-            req.observed >= 0 && req.observed <= tick && tick - req.observed <= 40 && due <= tick + 40;
-  if (ok && !req.ability) {
-    PlayerStateView ps;
-    CardStateView card;
-    void *world = read_field<void *>(manager, 0xa8);
-    ok = read_player_state(world, req.owner, &ps) && req.hand >= 0 && req.hand < ps.hand.count;
-    if (ok) {
-      const int deck_slot = static_cast<const std::int32_t *>(ps.hand.data)[req.hand];
-      ok = read_card_state(ps, deck_slot, true, &card) && card.selection_valid &&
-           card.card_id == req.expected_card;
-    }
-    if (ok) {
-      const int form_code = static_cast<int>(card.card_parameter & 0x0fu);
-      const char *form_label = form_code == 1 ? "evolved" : (form_code == 2 ? "hero" : "normal");
-      // 16.635.1 ct=153 线格式：t=due-20-1, t2=due-1（与引擎 exec 在 t2+1、land=t+20 严格对齐）
-      const int cmd_t = due - kLiveCommandAgeTicks - 1;
-      const int cmd_t2 = due - 1;
-      std::snprintf(cmd_json, sizeof(cmd_json),
-                    "{\"ct\":153,\"c\":{\"t\":%d,\"t2\":%d,\"idHi\":%u,\"idLo\":%u,"
-                    "\"px\":%d,\"py\":%d,\"sid\":-1,\"sel\":{\"os\":%d,\"pd\":%u}}}",
-                    cmd_t, cmd_t2, ps.account_id_high, ps.account_id_low, req.x, req.y, card.command_card_id,
-                    card.card_parameter);
-      ok = inject_logic_command(manager, cmd_json);
-      if (ok) {
-        std::snprintf(receipt, sizeof(receipt),
-                      "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d,\"cardId\":%d,"
-                      "\"commandCardId\":%d,\"cardParameter\":%u,\"deckSlot\":%d,\"cost\":%d,"
-                      "\"formCode\":%d,\"formName\":\"%s\"}",
-                      due, tick, card.card_id, card.command_card_id, card.card_parameter, card.deck_slot, card.cost,
-                      form_code, form_label);
-      }
-    }
-  } else if (ok && req.ability) {
-    PlayerStateView ps;
-    std::uint32_t hero_oid = 0;
-    void *world = read_field<void *>(manager, 0xa8);
-    ok = read_player_state(world, req.owner, &ps) &&
-         find_champion_oid_for_owner(manager, req.owner, req.object_index, req.secondary_index, &hero_oid);
-    if (ok) {
-      const int cmd_t = std::max(0, due - 2);
-      std::snprintf(cmd_json, sizeof(cmd_json),
-                    "{\"ct\":189,\"c\":{\"t\":%d,\"t2\":%d,\"idHi\":%u,\"idLo\":%u,\"cgid\":%u}}", cmd_t, cmd_t + 1,
-                    ps.account_id_high, ps.account_id_low, hero_oid);
-      ok = inject_logic_command(manager, cmd_json);
-      if (ok) {
-        std::snprintf(receipt, sizeof(receipt),
-                      "{\"ok\":true,\"async\":true,\"executeTick\":%d,\"queuedTick\":%d}", due, tick);
-      }
-    }
-  }
-  if (!ok) {
-    std::snprintf(receipt, sizeof(receipt), "{\"ok\":false,\"error\":\"native action rejected\",\"tick\":%d}", tick);
-  }
-  return receipt;
-}
+#include "battle_frame_v16.h"
 
 void process_local_commands(void *manager, int tick) {
   std::deque<std::shared_ptr<LocalCommand>> reqs;
@@ -1729,9 +1079,6 @@ int v16_ability_execute(void *command, void *manager, int phase, int feedback) {
 }
 
 std::int32_t v16_local_authority(void *manager) {
-#if defined(FIRSTLIGHT_PPO)
-  if (manager && manager == g_training_manager) return 1;
-#endif
   if (manager && manager == g_scene_manager) return 1;
   return g_orig_local_authority(manager);
 }
@@ -1766,10 +1113,6 @@ void v16_pending_event_setter(void *game_app, std::int32_t event, std::int32_t a
 }
 
 void v16_main_battle_click(void *page, void *clicked) {
-#if defined(FIRSTLIGHT_PPO)
-  // 训练进程只接收宿主的建局请求。
-  return;
-#endif
   if (g_boot_ready.load(std::memory_order_acquire) && g_deck_storage && process_range_is_readable(page, 0x150)) {
     // 16.635.1: Battle 按钮 wrapper 位于 page+0x148
     void *wrapper = read_field<void *>(page, 0x148);
@@ -1873,19 +1216,11 @@ void v16_game_state_step(void *manager) {
   g_orig_gs_step(manager);
 }
 
-#if defined(FIRSTLIGHT_PPO)
-void close_training_match();
-void close_training_group();
-#endif
 
 void process_scene_requests_on_game_thread() {
   static std::string published_deck;
   // 窗口重建后旧场景已销毁。只在游戏线程清理，保留进程级配置和递增的对局编号。
   if (g_restart_requested.exchange(false)) {
-#if defined(FIRSTLIGHT_PPO)
-    close_training_group();
-    close_training_match();
-#endif
     g_battle_running.store(false);
     g_offline_active.store(false);
     g_home_requested.store(false);
@@ -2050,19 +1385,12 @@ void process_scene_requests_on_game_thread() {
   LOGI("本地对战启动结果=%d generation=%llu", ok ? 1 : 0, static_cast<unsigned long long>(g_generation));
 }
 
-#if defined(FIRSTLIGHT_PPO)
-#include "probe_sha256.h"
-#include "ppo_bridge_v16.h"
-#endif
 
 void v16_game_mode_update(void *singleton, float seconds) {
   process_scene_requests_on_game_thread();
   if (g_boot_ready.load(std::memory_order_acquire) && !g_foreground.load(std::memory_order_acquire)) {
     seconds = 0.0f;
   }
-#if defined(FIRSTLIGHT_PPO)
-  process_training_requests();
-#endif
   if (g_battle_running.load(std::memory_order_acquire) && g_scene_manager && !g_result_shown) {
     process_local_commands(g_scene_manager, g_gs_tick(g_scene_manager));
     std::lock_guard<std::mutex> lock(g_local_mutex);
@@ -2183,9 +1511,6 @@ bool bootstrap_v16_probe() {
                                   reinterpret_cast<void **>(&g_orig_game_mode_update), "GameMode 主循环驱动");
     LOGI("16.635.1 离线对战探针初始化完成 allHooksOk=%d", all_ok ? 1 : 0);
     if (!all_ok) return false;
-#if defined(FIRSTLIGHT_PPO)
-    start_training_control_server(info.path);
-#endif
   }
   return true;
 }

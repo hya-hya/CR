@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import math
 import time
 import uuid
@@ -47,6 +48,7 @@ from .contracts import (
     EpisodeConfigV1,
     EventV1,
     EvolutionPhase,
+    FrozenMapping,
     EvolutionRuntimeStateV1,
     ObservationTier,
     ObservationV1,
@@ -147,6 +149,12 @@ MIRROR_CARD_ID = 28_000_006
 ABILITY_ATTESTATION_MIN_GRACE_TICKS = 40
 ABILITY_ATTESTATION_CAST_MARGIN_TICKS = 20
 _ABILITY_PENDING_STATUSES = frozenset({"queued", "awaiting_execution"})
+
+
+def ability_attestation_grace_ticks(cast_time_ms: float | None) -> int:
+    """技能执行拍后的核验期。采集端与离线复核共用同一规则。"""
+    cast_ticks = math.ceil(float(cast_time_ms or 0) / TICK_MS)
+    return max(ABILITY_ATTESTATION_MIN_GRACE_TICKS, cast_ticks + ABILITY_ATTESTATION_CAST_MARGIN_TICKS)
 
 
 def _ability_activation_evidence(before: tuple[int, int, int], after: tuple[int, int, int]) -> list[str]:
@@ -263,6 +271,10 @@ class _RichObservationContext:
     snapshot: RichTelemetrySnapshot
     canonical_ids: Mapping[EntityKey, int]
     visible_keys: frozenset[EntityKey]
+    # 同一原子帧的事件差分、实体投影和溢出检查共用这份未裁剪的公开实体表。
+    arena_entities: dict[int, dict[str, Any]]
+    objects: Sequence[Mapping[str, Any]]
+    tower_items: Mapping[int, Mapping[str, Any] | None]
 
     def item_for_raw(self, item: Mapping[str, Any]) -> RichObjectTelemetry:
         try:
@@ -296,6 +308,24 @@ class _NativePublicCardPlay:
     tick: int
     deployment: RichCombatDeploymentContext
     position: tuple[float, float] | None
+
+
+_RECEIPT_EVENTS = frozenset((
+    "card_form_command_queued", "ability_command_queued", "action_executed", "action_rejected", "action_unattested",
+))
+_NO_ACTION_MASK = ActionMaskV1()
+_ONGOING = TerminalV1()
+
+
+@dataclass(frozen=True, slots=True)
+class BattleEvidence:
+    owner: int
+    tick: int
+    towers: tuple[TowerStateV1, ...]
+    events: tuple[EventV1, ...]
+    terminal: TerminalV1
+    truncated: bool
+    action_mask: ActionMaskV1 = _NO_ACTION_MASK
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +396,48 @@ def _elixir_generated_raw(start_tick: int, end_tick: int) -> float:
     return generated
 
 
+@lru_cache(maxsize=128)
+def _tower_footprint(x: float, y: float, entity_id: int, kind: str) -> OccupiedFootprintV1:
+    size = 4 if kind == "king" else 3
+    return OccupiedFootprintV1(x, y, size, size, f"tower:{entity_id}:{kind}")
+
+
+@lru_cache(maxsize=512)
+def _ordinary_tower_provenance(tick: int) -> SemanticProvenanceV1:
+    return SemanticProvenanceV1(
+        field_evidence={
+            name: SemanticEvidenceLevel.NOT_APPLICABLE if name == "tower_troop_runtime"
+            else SemanticEvidenceLevel.UNKNOWN for name in TOWER_RUNTIME_SEMANTIC_FIELDS
+        },
+        observed_tick=tick,
+    )
+
+
+@lru_cache(maxsize=2048)
+def _tower_provenance(evidence, sources, tick, notes, troop_evidence):
+    fields = dict(sources)
+    if troop_evidence == SemanticEvidenceLevel.NATIVE_DERIVED:
+        fields["tower_troop_runtime"] = ("objects[].towerTroopRuntime", "towerTroopRuntime")
+    return SemanticProvenanceV1(
+        field_evidence=dict(evidence, tower_troop_runtime=troop_evidence),
+        source_fields=fields, observed_tick=tick, notes=notes,
+    )
+
+
+@lru_cache(maxsize=512)
+def _one_tick_wait_events(tick: int) -> tuple[EventV1, EventV1]:
+    return tuple(
+        EventV1(
+            tick=tick,
+            event_type="action_requested",
+            owner=owner,
+            data={"action_id": None, "kind": ActionKind.WAIT.value, "compound_index": 0,
+                  "compound_size": 1, "private_to": owner},
+        )
+        for owner in (0, 1)
+    )
+
+
 class BattleEnvV1:
     """Parallel, two-sided, canonical battle environment.
 
@@ -375,6 +447,8 @@ class BattleEnvV1:
     """
 
     possible_agents = (0, 1)
+    # 满批采集可按完整构造参数复用不可变塔状态。原生身份及可见性仍在每次构造前核验。
+    _tower_state = TowerStateV1
 
     def __init__(
         self,
@@ -504,14 +578,18 @@ class BattleEnvV1:
         self._rich_cache: RichTelemetrySnapshot | None = None
         self._fair_context_cache_identity: tuple[int, int, int | None] | None = None
         self._fair_context_cache: _RichObservationContext | None = None
+        self._building_cache: tuple[tuple[OccupiedFootprintV1, ...], tuple[int, ...]] | None = None
         self._fair_scene_cache_identity: tuple[int, int, int | None] | None = None
         self._fair_scene_cache: (
-            tuple[_RichObservationContext | None, tuple[TowerStateV1, ...], tuple[EntityStateV1, ...], int] | None
+            tuple[_RichObservationContext, tuple[TowerStateV1, ...], tuple[EntityStateV1, ...] | None, int] | None
         ) = None
         self._initial_tower_hp: dict[int, float] = {}
-        self._tower_object_keys: dict[int, int] = {}
+        self._tower_by_object: dict[int, tuple[int, int, str, int, int]] = {}
         self._activated_king_tower_ids: set[int] = set()
         self._events: deque[EventV1] = deque(maxlen=event_limit)
+        # 可见性在事件生成时已固定。按原始队列同步淘汰，避免每拍重复判断私有范围。
+        self._visible_events = (deque(), deque())
+        self._receipt_events = (deque(), deque())
         self._event_archive: dict[str, dict[str, int]] = {}
         self._pending: list[_PendingRecord] = []
         self._pending_abilities: list[_PendingAbilityRecord] = []
@@ -549,7 +627,11 @@ class BattleEnvV1:
         self._decision_deadline_native: dict[int, int] = {0: 0, 1: 0}
         self._last_advance_event = False
         self._placement_mask_cache: dict[tuple[Any, ...], Mapping[str, Any]] = {}
-        self._runtime_placement_cache: dict[tuple[Any, ...], tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+        self._runtime_placement_cache: dict[
+            tuple[Any, ...], tuple[Mapping[str, Any], tuple[Mapping[str, Any], bool]]
+        ] = {}
+        self._hand_contracts = {}
+        self._slot_placements = {}
         self._ordinary_tower_cache: dict[tuple[int, int, int | None], tuple[TowerStateV1, ...]] = {}
         self._action_mask_cache: dict[tuple[Any, ...], ActionMaskV1] = {}
         self._action_player_runtime_cache: dict[tuple[int, int, int | None, int], Any] = {}
@@ -911,16 +993,22 @@ class BattleEnvV1:
         """清除训练和外部观测共用的单局状态。"""
         self._raw = None
         self._invalidate_rich_cache()
+        self._hand_contracts.clear()
+        self._slot_placements.clear()
         self._ordinary_tower_cache.clear()
         self._action_mask_cache.clear()
         self._action_player_runtime_cache.clear()
         self._events.clear()
+        for visible in self._visible_events:
+            visible.clear()
+        for receipts in self._receipt_events:
+            receipts.clear()
         self._event_archive.clear()
         self._pending.clear()
         self._pending_abilities.clear()
         self._revealed = {0: set(), 1: set()}
         self._entity_birth.clear()
-        self._previous_entities.clear()
+        self._previous_entities = {}
         self._previous_rich_objects.clear()
         self._previous_player_runtime.clear()
         self._combat_event_identity = None
@@ -945,7 +1033,7 @@ class BattleEnvV1:
         self._truncated = False
         self._trace.clear()
         self._last_advance_event = False
-        self._tower_object_keys = {}
+        self._tower_by_object = {}
         self._activated_king_tower_ids.clear()
         self._initial_tower_hp.clear()
 
@@ -956,7 +1044,9 @@ class BattleEnvV1:
         snapshot: RichTelemetrySnapshot | None = None,
     ) -> None:
         self._raw = dict(raw)
-        self._tower_object_keys = tower_keys
+        if set(tower_keys) != {row[0] for row in TOWER_LAYOUT} or len(set(tower_keys.values())) != len(TOWER_LAYOUT):
+            raise BattleEnvError("initial fixed towers do not have unique native identities")
+        self._tower_by_object = {tower_keys[row[0]]: row for row in TOWER_LAYOUT}
         if snapshot is not None:
             self._prime_rich_cache(self._raw, snapshot)
         # Initial elixir is deterministic public ruleset state.  Seeding the
@@ -973,7 +1063,7 @@ class BattleEnvV1:
         self._initial_tower_hp = {tower.entity_id: tower.max_hitpoints for tower in initial_towers}
         self._previous_towers = {tower.entity_id: tower for tower in initial_towers}
         initial_rich_context = self._rich_context(self._raw)
-        self._previous_entities = self._raw_entity_map(self._raw, rich_context=initial_rich_context)
+        self._previous_entities = initial_rich_context.arena_entities
         self._prime_combat_event_cursor(initial_rich_context.snapshot)
         self._prime_phase_event_cursor(initial_rich_context.snapshot)
         self._prime_visibility_event_cursor(initial_rich_context.snapshot)
@@ -1045,6 +1135,7 @@ class BattleEnvV1:
         self._rich_cache = None
         self._fair_context_cache_identity = None
         self._fair_context_cache = None
+        self._building_cache = None
         self._fair_scene_cache_identity = None
         self._fair_scene_cache = None
 
@@ -1146,13 +1237,10 @@ class BattleEnvV1:
 
     def _tower_identity_for_item(self, item: Mapping[str, Any]) -> tuple[int, int, str, int, int] | None:
         object_key = _entity_id(item)
-        tower_object_keys = getattr(self, "_tower_object_keys", {})
-        identities = tuple(identity for identity in TOWER_LAYOUT if tower_object_keys.get(identity[0]) == object_key)
-        if not identities:
+        identity = self._tower_by_object.get(object_key)
+        if identity is None:
             return None
-        if len(identities) != 1:
-            raise BattleEnvError("one native object identity is bound to multiple towers")
-        entity_id, owner, kind, x, y = identities[0]
+        entity_id, owner, kind, x, y = identity
         if (
             int(item.get("owner", -1)) != owner
             or (int(item.get("x", -1)), int(item.get("y", -1))) != (x, y)
@@ -1162,11 +1250,16 @@ class BattleEnvV1:
             raise BattleEnvError(
                 f"bound native tower identity changed metadata: entity_id={entity_id}, object_key={object_key}"
             )
-        return entity_id, owner, kind, x, y
+        return identity
 
-    def _bound_tower_items(self, raw: Mapping[str, Any]) -> dict[int, Mapping[str, Any] | None]:
+    def _bound_tower_items(self, raw: Mapping[str, Any]) -> Mapping[int, Mapping[str, Any] | None]:
+        # 普通帧和丰富遥测共用原子采集的对象列表。独立传入的列表仍须完整核验。
+        context = self._fair_context_cache
+        if (context is not None and context.objects is raw.get("objects")
+                and self._fair_context_cache_identity == self._rich_identity(raw)):
+            return context.tower_items
         expected_ids = {item[0] for item in TOWER_LAYOUT}
-        if set(self._tower_object_keys) != expected_ids:
+        if len(self._tower_by_object) != len(expected_ids):
             raise BattleEnvError("fixed native tower identities are not initialized")
         result: dict[int, Mapping[str, Any] | None] = {entity_id: None for entity_id in expected_ids}
         for item in raw.get("objects", ()):
@@ -1190,17 +1283,33 @@ class BattleEnvV1:
             return self._fair_context_cache
         snapshot = self._rich_snapshot_for(raw)
         canonical_ids: dict[EntityKey, int] = {}
+        seen_ids: set[int] = set()
+        arena_entities = {}
+        owner_root_keys = frozenset(
+            player.owner_entity_key
+            for player in snapshot.players.values()
+            if player.owner_root_validated and player.owner_entity_key is not None
+        )
         fixed_tower_keys: set[EntityKey] = set()
-        for raw_item in raw.get("objects", ()):
+        if len(self._tower_by_object) != len(TOWER_LAYOUT):
+            raise BattleEnvError("fixed native tower identities are not initialized")
+        tower_items: dict[int, Mapping[str, Any] | None] = dict.fromkeys(row[0] for row in TOWER_LAYOUT)
+        objects = raw.get("objects", ())
+        for raw_item in objects:
             if raw_item.get("null"):
                 continue
+            tower_identity = self._tower_identity_for_item(raw_item)
+            if tower_identity is not None:
+                tower_id = tower_identity[0]
+                if tower_items[tower_id] is not None:
+                    raise BattleEnvError(f"native capture repeated tower identity {tower_id}")
+                tower_items[tower_id] = raw_item
             item = snapshot.at_slot(int(raw_item["slot"]))
             if item is None:
                 # 活对象槽位为 None 只可能来自 synth 的刻意词表过滤（raw null
                 # 行已被上方闸过）——与部署侧 natobs 原位 null 化同口径：
                 # 实体整体不可见，不构成 slot 错位。
                 continue
-            tower_identity = self._tower_identity_for_item(raw_item)
             canonical_id = (
                 int(tower_identity[0])
                 if tower_identity is not None
@@ -1211,17 +1320,15 @@ class BattleEnvV1:
             )
             if item.entity_key in canonical_ids:
                 raise BattleEnvError(f"duplicate canonical rich identity {item.entity_key}")
-            if canonical_id in canonical_ids.values():
+            if canonical_id in seen_ids:
                 raise BattleEnvError(f"duplicate canonical entity id {canonical_id} during rich merge")
+            seen_ids.add(canonical_id)
             canonical_ids[item.entity_key] = canonical_id
             if tower_identity is not None:
                 fixed_tower_keys.add(item.entity_key)
+            elif item.entity_key not in owner_root_keys:
+                arena_entities[canonical_id] = dict(raw_item)
 
-        owner_root_keys = frozenset(
-            player.owner_entity_key
-            for player in snapshot.players.values()
-            if player.owner_root_validated and player.owner_entity_key is not None
-        )
         # Native invisibility/submerge state controls unit acquisition and
         # interaction; it does not hide the arena entity from either player.
         # Ghost has a public translucent render, Tesla has a public submerged
@@ -1229,53 +1336,21 @@ class BattleEnvV1:
         # objects remain private implementation state.
         private_owner_root_keys = owner_root_keys.difference(fixed_tower_keys)
         visible_keys = frozenset(canonical_ids).difference(private_owner_root_keys)
-        result = _RichObservationContext(snapshot=snapshot, canonical_ids=canonical_ids, visible_keys=visible_keys)
+        result = _RichObservationContext(snapshot, canonical_ids, visible_keys, arena_entities, objects, tower_items)
         # Both FAIR actors see the same public arena objects. Actor-private
         # state is projected later by _players, action_mask and _events_for.
         self._fair_context_cache_identity = identity
         self._fair_context_cache = result
+        self._building_cache = None
         return result
 
-    def _visible_entity_count(self, raw: Mapping[str, Any], context: _RichObservationContext) -> int:
-        count = 0
-        for item in raw.get("objects", ()):
-            if item.get("null") or context.is_filtered(item):
-                continue
-            if self._is_bound_tower_item(item):
-                continue
-            rich_item = context.item_for_raw(item)
-            if rich_item.entity_key in context.visible_keys:
-                count += 1
-        return count
-
-    def _raw_entity_map(
-        self, raw: Mapping[str, Any], *, rich_context: _RichObservationContext | None = None
-    ) -> dict[int, dict[str, Any]]:
-        result: dict[int, dict[str, Any]] = {}
-        owner_root_keys = (
-            frozenset(
-                player.owner_entity_key
-                for player in rich_context.snapshot.players.values()
-                if player.owner_root_validated and player.owner_entity_key is not None
-            )
-            if rich_context is not None
-            else frozenset()
-        )
-        for item in raw.get("objects", ()):
-            if item.get("null"):
-                continue
-            if self._is_bound_tower_item(item):
-                continue
-            if rich_context is not None:
-                if rich_context.is_filtered(item):
-                    continue
-                rich_item = rich_context.item_for_raw(item)
-                if rich_item.entity_key in owner_root_keys:
-                    continue
-                result[rich_context.canonical_ids[rich_item.entity_key]] = dict(item)
-            else:
-                result[_entity_id(item)] = dict(item)
-        return result
+    def _raw_entity_map(self, raw: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
+        """单独检查原始帧时使用。训练时的公开实体由同拍上下文提供。"""
+        return {
+            _entity_id(item): dict(item)
+            for item in raw.get("objects", ())
+            if not item.get("null") and not self._is_bound_tower_item(item)
+        }
 
     def _configured_tower_troop_id(self, owner: int) -> int:
         if self.episode_config is None:
@@ -1305,6 +1380,7 @@ class BattleEnvV1:
                 return cached
         tower_items = self._bound_tower_items(raw)
         configured_tower_troops = {owner: self._configured_tower_troop_id(owner) for owner in (0, 1)}
+        # 只有大厨的控制器依赖存活边塔数。
         surviving_side_towers = {
             owner: sum(
                 1
@@ -1314,7 +1390,8 @@ class BattleEnvV1:
                 and tower_items[entity_id] is not None
                 and float(tower_items[entity_id]["hp"]) > 0
             )
-            for owner in (0, 1)
+            for owner, troop in configured_tower_troops.items()
+            if troop == ROYAL_CHEF_TOWER_TROOP_ID
         }
         if rich_context is not None and any(
             tower_troop_id in {159_000_002, 159_000_004} for tower_troop_id in configured_tower_troops.values()
@@ -1405,18 +1482,9 @@ class BattleEnvV1:
                     if not tower_runtime_relevant
                     else SemanticEvidenceLevel.UNKNOWN
                 )
-                tower_provenance = SemanticProvenanceV1(
-                    field_evidence={**tower_provenance.field_evidence, "tower_troop_runtime": tower_runtime_evidence},
-                    source_fields={
-                        **tower_provenance.source_fields,
-                        **(
-                            {"tower_troop_runtime": ("objects[].towerTroopRuntime", "towerTroopRuntime")}
-                            if tower_runtime_state is not None
-                            else {}
-                        ),
-                    },
-                    observed_tick=tower_provenance.observed_tick,
-                    notes=tower_provenance.notes,
+                tower_provenance = _tower_provenance(
+                    tuple(tower_provenance.field_evidence.items()), tuple(tower_provenance.source_fields.items()),
+                    tower_provenance.observed_tick, tower_provenance.notes, tower_runtime_evidence,
                 )
                 runtime_fields = {
                     "shield": runtime.shield or 0.0,
@@ -1429,19 +1497,9 @@ class BattleEnvV1:
                     "runtime_provenance": tower_provenance,
                 }
             elif not tower_runtime_relevant:
-                runtime_fields["runtime_provenance"] = SemanticProvenanceV1(
-                    field_evidence={
-                        name: (
-                            SemanticEvidenceLevel.NOT_APPLICABLE
-                            if name == "tower_troop_runtime"
-                            else SemanticEvidenceLevel.UNKNOWN
-                        )
-                        for name in TOWER_RUNTIME_SEMANTIC_FIELDS
-                    },
-                    observed_tick=self._canonical_tick(int(raw["tick"])),
-                )
+                runtime_fields["runtime_provenance"] = _ordinary_tower_provenance(self._canonical_tick(int(raw["tick"])))
             result.append(
-                TowerStateV1(
+                self._tower_state(
                     entity_id=entity_id,
                     owner=owner,
                     tower_kind=kind,
@@ -1490,16 +1548,15 @@ class BattleEnvV1:
 
     def _uses_fl16_finalization(self) -> bool:
         return (getattr(self.native, "offline_selfplay", False)
-                and self.native.identity.get("service") == "fl16-ppo-bridge")
+                and self.native.identity.get("service") in ("fl16-ppo-bridge", "fl16-local-batch"))
 
     def _terminal(self, raw: Mapping[str, Any], towers: Sequence[TowerStateV1]) -> TerminalV1:
-        kings = {item.owner: item for item in towers if item.tower_kind == "king"}
-        dead_kings = [owner for owner, tower in kings.items() if not tower.active]
         finalized = raw.get("finalized", raw.get("finalizedEnded"))
         # 离线引擎可能先将王塔扣至零，下一拍才写入胜负。只在引擎确认后结算奖励。
         fl16 = self._uses_fl16_finalization()
         if fl16 and finalized is not True:
-            return TerminalV1()
+            return _ONGOING
+        dead_kings = [item.owner for item in towers if item.tower_kind == "king" and not item.active]
         ended = (bool(finalized) if finalized is not None else bool(raw.get("ended"))) or bool(dead_kings)
         if not ended:
             return TerminalV1()
@@ -1588,15 +1645,19 @@ class BattleEnvV1:
         context = rich_context or self._rich_context(source)
         if context is None:
             return {}, {"status": "unavailable", "reason": "rich_runtime_missing"}
-        raw_player = _player(source, owner)
         rich_player = context.snapshot.players.get(owner)
         if rich_player is None:
             return {}, {"status": "unavailable", "reason": "owner_runtime_missing"}
+        if native_command_available and not rich_player.ability_runtime and not rich_player.evolution_runtime:
+            return {}, {"status": "masked", "command": "native_ct2_T_Tplus1", "sources": {}}
         runtime = self._action_player_runtime(owner, source, context)
         if runtime is None:
             return {}, {"status": "unavailable", "reason": "owner_runtime_missing"}
         if not native_command_available:
             return {}, {"status": "unavailable", "reason": "native_command_api_missing"}
+        if not runtime.ability_runtime_states:
+            return {}, {"status": "masked", "command": "native_ct2_T_Tplus1", "sources": {}}
+        raw_player = _player(source, owner)
         key_by_canonical_id = {canonical_id: entity_key for entity_key, canonical_id in context.canonical_ids.items()}
         elixir = float(int(raw_player.get("elixirRaw", 0))) / 10_000.0
         candidates: dict[int, tuple[AbilityRuntimeStateV1, EntityKey]] = {}
@@ -1750,17 +1811,11 @@ class BattleEnvV1:
     ) -> Mapping[str, int | float]:
         """Project one private native selection without losing Mirror state."""
 
-        if any(
-            isinstance(card.get(field), bool) or not isinstance(card.get(field), int)
-            for field in ("cardId", "handIndex", "cost")
-        ):
+        if type(card.get("cardId")) is not int or type(card.get("handIndex")) is not int or type(card.get("cost")) is not int:
             raise BattleEnvError("native hand selection lacks exact identity/slot/cost")
-        try:
-            visible_card_id = int(card["cardId"])
-            hand_slot = int(card["handIndex"])
-            effective_cost = float(card["cost"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise BattleEnvError("native hand selection lacks exact identity/slot/cost") from error
+        visible_card_id = card["cardId"]
+        hand_slot = card["handIndex"]
+        effective_cost = float(card["cost"])
         for field in ("commandCardId", "formCode", "cardParameter"):
             value = card.get(field)
             if value is not None and type(value) is not int:
@@ -1777,6 +1832,13 @@ class BattleEnvV1:
             raise BattleEnvError("native hand formCode contradicts cardParameter")
         raw_effective = card.get("commandCardId")
         native_effective_card_id = visible_card_id if raw_effective is None else int(raw_effective)
+        # 固定卡表和对局配置下只复用已验证的不可变投影，逐帧检查原始字段和形态一致性。
+        # 常规形态表是只读常量，无需逐槽复制。实读进化别名仍完整参与校验和缓存键。
+        aliases = () if form_aliases is NORMAL_MODE_HERO_FORM_TO_BASE_CARD else tuple((form_aliases or {}).items())
+        key = (owner, visible_card_id, hand_slot, effective_cost, native_form_code, raw_effective, aliases)
+        cached = self._hand_contracts.get(key)
+        if cached is not None:
+            return cached
         effective_card_id, form_code = self._policy_effective_identity(
             native_effective_card_id, native_form_code, form_aliases=form_aliases, owner=owner
         )
@@ -1795,7 +1857,7 @@ class BattleEnvV1:
                 raise BattleEnvError("ordinary hand selection changed effective card identity")
         if not 0.0 <= effective_cost <= 15.0:
             raise BattleEnvError("native hand selection has invalid effective cost/form")
-        return frozen_mapping(
+        result = frozen_mapping(
             {
                 "hand_slot": hand_slot,
                 "visible_card_id": visible_card_id,
@@ -1806,11 +1868,15 @@ class BattleEnvV1:
                 "native_form_code": native_form_code,
             }
         )
+        if len(self._hand_contracts) >= 256:
+            self._hand_contracts.clear()
+        self._hand_contracts[key] = result
+        return result
 
     def _native_form_aliases(self, rich_context: _RichObservationContext) -> Mapping[int, int]:
         """Join exact runtime form globals to normal-mode base card IDs."""
 
-        aliases: dict[int, int] = dict(NORMAL_MODE_HERO_FORM_TO_BASE_CARD)
+        aliases = None
         for player in rich_context.snapshot.players.values():
             for evolution in player.evolution_runtime or ():
                 form_id = evolution.evolution_form_global_id
@@ -1821,22 +1887,18 @@ class BattleEnvV1:
                 spec = self.card_specs.get(base_card_id)
                 if spec is None or spec.evolution is None:
                     raise BattleEnvError("native evolution form has no policy base-card contract")
+                if aliases is None:
+                    aliases = dict(NORMAL_MODE_HERO_FORM_TO_BASE_CARD)
                 previous = aliases.get(form_card_id)
                 if previous is not None and previous != base_card_id:
                     raise BattleEnvError("native form card maps to multiple base card identities")
                 aliases[form_card_id] = base_card_id
-        return aliases
+        return aliases if aliases is not None else NORMAL_MODE_HERO_FORM_TO_BASE_CARD
 
     @staticmethod
     def _active_tower_footprints(towers: Sequence[TowerStateV1]) -> tuple[OccupiedFootprintV1, ...]:
         return tuple(
-            OccupiedFootprintV1(
-                float(tower.position[0]),
-                float(tower.position[1]),
-                4 if tower.tower_kind == "king" else 3,
-                4 if tower.tower_kind == "king" else 3,
-                f"tower:{tower.entity_id}:{tower.tower_kind}",
-            )
+            _tower_footprint(float(tower.position[0]), float(tower.position[1]), tower.entity_id, tower.tower_kind)
             for tower in towers
             if tower.active
         )
@@ -1846,6 +1908,11 @@ class BattleEnvV1:
     ) -> tuple[tuple[OccupiedFootprintV1, ...], tuple[int, ...]]:
         """Project live native building roots into exact occupied rectangles."""
 
+        # 同拍双方共用原生占位。排队中的建筑可能在本拍内变化，有待执行命令时逐次重算。
+        share = (not self._pending and raw is self._raw and rich_context is not None
+                 and rich_context is self._fair_context_cache and rich_context.objects is raw.get("objects"))
+        if share and self._building_cache is not None:
+            return self._building_cache
         occupied: dict[tuple[int, int, int, int], OccupiedFootprintV1] = {}
         unknown: set[int] = set()
         evolution_aliases: dict[int, int] = {}
@@ -1862,14 +1929,17 @@ class BattleEnvV1:
         for item in raw.get("objects", ()):
             if item.get("null") or float(item.get("hp", 0.0) or 0.0) <= 0.0:
                 continue
-            position = (int(item.get("x", -1)), int(item.get("y", -1)))
-            if self._is_bound_tower_item(item):
+            # 同一原子帧的所有塔身份已经在 _rich_context 核过，只有建筑需要再次排除塔。
+            if not share and self._is_bound_tower_item(item):
                 continue
             raw_card_id = int(item.get("cardId", 0) or 0)
             resolved_card_id = evolution_aliases.get(raw_card_id, raw_card_id)
             spec = self.card_specs.get(resolved_card_id)
             if spec is None or spec.kind.value != "building":
                 continue
+            if share and self._is_bound_tower_item(item):
+                continue
+            position = (int(item.get("x", -1)), int(item.get("y", -1)))
             placement_profile = building_placement_profile(resolved_card_id)
             if (
                 placement_profile is not None
@@ -1916,7 +1986,10 @@ class BattleEnvV1:
                 footprint.height_tiles,
                 (f"pending-building:{pending.effective_card_id}:{pending.action.action_id}"),
             )
-        return (tuple(occupied[key] for key in sorted(occupied)), tuple(sorted(unknown)))
+        result = (tuple(occupied[key] for key in sorted(occupied)), tuple(sorted(unknown)))
+        if share:
+            self._building_cache = result
+        return result
 
     def _cached_placement_entry(
         self,
@@ -2018,7 +2091,7 @@ class BattleEnvV1:
         form_code: int,
         native_form_code: int,
         hold_slack_affordable: bool,
-    ) -> Mapping[str, Any]:
+    ) -> tuple[Mapping[str, Any], bool]:
         key = (
             id(base),
             visible_card_id,
@@ -2029,7 +2102,8 @@ class BattleEnvV1:
             native_form_code,
             hold_slack_affordable,
         )
-        cached = self._runtime_placement_cache.get(key)
+        frozen = isinstance(base, FrozenMapping)
+        cached = self._runtime_placement_cache.get(key) if frozen else None
         if cached is not None and cached[0] is base:
             return cached[1]
         result = frozen_mapping(
@@ -2044,18 +2118,22 @@ class BattleEnvV1:
                 "hold_slack_affordable": hold_slack_affordable,
             }
         )
-        if len(self._runtime_placement_cache) >= 4096:
-            self._runtime_placement_cache.clear()
-        # Retaining the base object makes the identity key immune to id reuse.
-        self._runtime_placement_cache[key] = (base, result)
-        return result
+        # 只复用冻结掩码的非空性，不缓存本拍是否可出牌。持有原件可避免地址复用。
+        checked = result, any(any(row) for row in result["row_major"])
+        if frozen:
+            if len(self._runtime_placement_cache) >= 4096:
+                self._runtime_placement_cache.clear()
+            self._runtime_placement_cache[key] = (base, checked)
+        return checked
 
     def _selection_available(
         self, owner: int, player: Mapping[str, Any], card: Mapping[str, Any],
     ) -> bool:
         return card.get("cardParameter") is not None and card.get("cost") is not None
 
-    def action_mask(self, owner: int, raw: Mapping[str, Any] | None = None) -> ActionMaskV1:
+    def action_mask(
+        self, owner: int, raw: Mapping[str, Any] | None = None, *, legal_placements_only: bool = False
+    ) -> ActionMaskV1:
         source = raw or self.raw_observation
         deadline = self._decision_deadline_native.get(owner, int(source.get("tick", 0)))
         identity = self._rich_identity(source)
@@ -2075,7 +2153,7 @@ class BattleEnvV1:
                 for item in pending_abilities
             ),
         )
-        cache_key = (*identity, int(owner), int(deadline), pending_signature)
+        cache_key = (*identity, int(owner), int(deadline), pending_signature, legal_placements_only)
         cached = self._action_mask_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -2117,6 +2195,7 @@ class BattleEnvV1:
         (occupied_building_footprints, unknown_occupied_building_ids) = self._occupied_building_footprints(
             source, rich_context
         )
+        terrain = lanes, active_tower_footprints, occupied_building_footprints, unknown_occupied_building_ids
         hand_by_index = {int(card["handIndex"]): card for card in player.get("hand", ())}
         pending_hand_slots = {item.hand_slot for item in pending_cards}
         # daybreak busy 掩码：有卡在飞 → 整侧只许 WAIT（严格无 overlap）；
@@ -2154,6 +2233,17 @@ class BattleEnvV1:
                 reasons[str(slot)] = "legal"
             if card is not None:
                 runtime = self._hand_runtime_contract(card, form_aliases=form_aliases, owner=owner)
+                if legal_placements_only and not legal:
+                    slots.append(False)
+                    continue
+                if legal_placements_only:
+                    # 已逐拍核过槽位、费用、形态与可负担性。这里只复用合法牌的几何投影。
+                    # 实时建筑、排队建筑、未知占位和倒塔路线全部参与比较。
+                    previous = self._slot_placements.get((owner, slot))
+                    if previous is not None and previous[0] is runtime and previous[1] == terrain:
+                        masks[str(slot)] = previous[2]
+                        slots.append(True)
+                        continue
                 visible_card_id = int(runtime["visible_card_id"])
                 effective_card_id = int(runtime["effective_card_id"])
                 spec = self.card_specs.get(effective_card_id)
@@ -2187,7 +2277,7 @@ class BattleEnvV1:
                     occupied_building_footprints=(occupied_building_footprints),
                     unknown_occupied_building_ids=(unknown_occupied_building_ids),
                 )
-                entry = self._cached_runtime_placement_entry(
+                entry, has_placement = self._cached_runtime_placement_entry(
                     entry,
                     visible_card_id=visible_card_id,
                     effective_card_id=effective_card_id,
@@ -2199,9 +2289,11 @@ class BattleEnvV1:
                         card.get("cost") is not None and int(card["cost"]) * 10_000 <= slack_elixir_raw
                     ),
                 )
-                if not any(any(row) for row in entry["row_major"]):
+                if not has_placement:
                     legal = False
                     reasons[str(slot)] = "no_legal_placement"
+                elif legal_placements_only:
+                    self._slot_placements[owner, slot] = runtime, terrain, entry
                 # 每拍重算可负担性，按布尔值区分缓存，避免重复冻结 576 格。
                 masks[str(slot)] = entry
             slots.append(legal)
@@ -2361,6 +2453,9 @@ class BattleEnvV1:
         waits = [action for action in actions if action.kind in {ActionKind.WAIT, ActionKind.WAIT_UNTIL_AFFORDABLE}]
         if waits and len(actions) != 1:
             raise BattleEnvError("WAIT cannot be mixed with compound commands")
+        # 普通等待始终合法。只有含手牌槽位或技能的决定需要构造掩码。
+        if waits and waits[0].kind == ActionKind.WAIT:
+            return
         mask = self.action_mask(owner, raw)
         for action in actions:
             self._validate_action(action, raw, mask=mask)
@@ -2471,6 +2566,28 @@ class BattleEnvV1:
             )
         return after, prefetched_rich
 
+    def _battle_evidence_result(self, owners, raw, towers, terminal):
+        context = self._rich_context(raw)
+        if any(tower.tower_troop_id in {159_000_002, 159_000_004} for tower in towers):
+            towers = self._extract_towers(raw, rich_context=context)
+        tick = self._canonical_tick(int(raw["tick"]))
+        truncated = self._truncated or bool(raw.get("truncated")) or len(context.arena_entities) > self.entity_limit
+        cutoff = max(0, tick - self.event_window_ticks)
+        observations = {
+            owner: BattleEvidence(
+                owner=owner,
+                tick=tick,
+                towers=towers,
+                events=tuple(event for event in self._receipt_events[owner] if event.tick >= cutoff),
+                terminal=terminal,
+                truncated=truncated,
+            )
+            for owner in owners
+        }
+        terminations = dict.fromkeys((0, 1, "__all__"), self._terminated)
+        truncations = dict.fromkeys((0, 1, "__all__"), self._truncated)
+        return observations, dict(self._last_rewards), terminations, truncations, {}
+
     def step(
         self,
         actions: Mapping[int, ActionV1 | Mapping[str, Any] | Sequence[ActionV1 | Mapping[str, Any]]],
@@ -2479,6 +2596,7 @@ class BattleEnvV1:
         observation_owners: Sequence[int] | None = None,
         policy_features_only: bool = False,
         deployment_events_only: bool = False,
+        battle_evidence_only: bool = False,
     ) -> tuple[dict[int, ObservationV1], dict[int, float], dict[Any, bool], dict[Any, bool], dict[Any, Any]]:
         if self._raw is None or self.episode_config is None:
             raise BattleEnvError("reset must be called before step")
@@ -2486,6 +2604,8 @@ class BattleEnvV1:
             raise BattleEnvError("episode is already finished; call reset")
         if deployment_events_only and not policy_features_only:
             raise ValueError("精简出牌观测仅用于事件策略采集")
+        if battle_evidence_only and (not policy_features_only or deployment_events_only):
+            raise ValueError("逐拍对局证据需要独立的采集模式")
         if observation_owners is None:
             output_owners = self.possible_agents
         else:
@@ -2498,6 +2618,23 @@ class BattleEnvV1:
                 raise ValueError("observation_owners must contain unique owners from {0,1}")
 
         before_native_tick = int(self._raw["tick"])
+        if battle_evidence_only and not record_trace and self.episode_config.render_mode == "headless" and all(
+            isinstance(pair := actions.get(owner), tuple) and len(pair) == 1 and
+            isinstance(action := pair[0], ActionV1) and action.kind == ActionKind.WAIT and action.owner == owner and
+            action.next_decision_ticks == 1 and action.card_id is None and action.action_id is None and
+            not action.metadata and before_native_tick >= self._decision_deadline_native.get(owner, before_native_tick)
+            for owner in self.possible_agents
+        ):
+            before = self._raw
+            before_towers = self._extract_towers(before)
+            for event in _one_tick_wait_events(self._canonical_tick(before_native_tick)):
+                self._append_event(event)
+            self._decision_deadline_native.update({0: before_native_tick + 1, 1: before_native_tick + 1})
+            after, rich = self._advance_headless(before, 1)
+            after_towers, terminal = self._ingest_observation_transition(before, after, rich)
+            self._last_rewards = self._rewards(before_towers, after_towers, terminal, 1)
+            return self._battle_evidence_result(output_owners, after, after_towers, terminal)
+
         normalized: dict[int, tuple[ActionV1, ...]] = {}
         acting_owners: set[int] = set()
         for owner in self.possible_agents:
@@ -2637,10 +2774,7 @@ class BattleEnvV1:
                         )
                         continue
                     expected = int(queued["executeTick"])
-                    cast_ticks = int(math.ceil(float(ability_spec.cast_time_ms or 0) / TICK_MS))
-                    attestation_grace_ticks = max(
-                        ABILITY_ATTESTATION_MIN_GRACE_TICKS, cast_ticks + ABILITY_ATTESTATION_CAST_MARGIN_TICKS
-                    )
+                    attestation_grace_ticks = ability_attestation_grace_ticks(ability_spec.cast_time_ms)
                     self._pending_abilities.append(
                         _PendingAbilityRecord(
                             action=action,
@@ -2671,6 +2805,7 @@ class BattleEnvV1:
                         data={
                             "action_id": action.action_id,
                             "ability_id": state.ability_id,
+                            "attestation_deadline_tick": self._canonical_tick(expected + attestation_grace_ticks),
                             "compound_index": compound_index,
                             "compound_size": len(normalized[owner]),
                             "expected_execution_tick": self._canonical_tick(expected),
@@ -2858,6 +2993,8 @@ class BattleEnvV1:
                 )
             )
 
+        if battle_evidence_only:
+            return self._battle_evidence_result(output_owners, after, after_towers, terminal)
         if deployment_events_only:
             observations = self._deployment_observations(output_owners, terminal)
         else:
@@ -2952,8 +3089,21 @@ class BattleEnvV1:
 
     def _append_event(self, event: EventV1) -> None:
         if len(self._events) == self.event_limit:
-            self._archive_event(self._events[0])
+            oldest = self._events[0]
+            self._archive_event(oldest)
+            for visible in self._visible_events:
+                if visible and visible[0] is oldest:
+                    visible.popleft()
+            if oldest.owner in (0, 1):
+                receipts = self._receipt_events[oldest.owner]
+                if receipts and receipts[0] is oldest:
+                    receipts.popleft()
         self._events.append(event)
+        for owner, visible in enumerate(self._visible_events):
+            if self._event_visible_to(event, owner):
+                visible.append(event)
+                if event.owner == owner and event.event_type in _RECEIPT_EVENTS:
+                    self._receipt_events[owner].append(event)
 
     def _emit_event(self, **fields: Any) -> None:
         """Create and retain an event through the same archive boundary."""
@@ -3750,6 +3900,8 @@ class BattleEnvV1:
         for entity_id in sorted(set(self._previous_rich_objects) & set(current)):
             old = self._previous_rich_objects[entity_id]
             new = current[entity_id]
+            if old is new:
+                continue
             common = {
                 "tick": tick,
                 "owner": new.owner if new.owner in (0, 1) else None,
@@ -3878,7 +4030,7 @@ class BattleEnvV1:
         for owner in sorted(set(self._previous_player_runtime) & set(current)):
             old = self._previous_player_runtime[owner]
             new = current[owner]
-            if old.ability_runtime is not None and new.ability_runtime is not None:
+            if old.ability_runtime and new.ability_runtime:
                 old_abilities = {
                     (item.controller_slot, item.action_data_global_id): item for item in old.ability_runtime
                 }
@@ -3941,7 +4093,7 @@ class BattleEnvV1:
                                 "private_to": owner,
                             },
                         )
-            if old.evolution_runtime is not None and new.evolution_runtime is not None:
+            if old.evolution_runtime and new.evolution_runtime:
                 old_slots = {(item.deck_slot, item.card_id): item for item in old.evolution_runtime}
                 new_slots = {(item.deck_slot, item.card_id): item for item in new.evolution_runtime}
                 for key in sorted(set(old_slots) & set(new_slots)):
@@ -4012,7 +4164,7 @@ class BattleEnvV1:
         tick = self._canonical_tick(int(after["tick"]))
         delta_ticks = max(1, int(after["tick"]) - int(before["tick"]))
         previous = self._previous_entities
-        current = self._raw_entity_map(after, rich_context=rich_context)
+        current = rich_context.arena_entities
         velocities: dict[int, tuple[float, float]] = {}
         for entity_id, item in current.items():
             card_id = int(item.get("cardId", -1))
@@ -4209,6 +4361,9 @@ class BattleEnvV1:
                 position=tuple(map(float, self._world_target(item.action))),
                 data=event_data,
             )
+        # 已核销的动作由事件与本拍返回值持有，后续可负担性和碰撞只查询未决队列。
+        if resolved:
+            self._pending[:] = [p for p in self._pending if p.status == "queued"]
         return tuple(resolved)
 
     def _resolve_pending_abilities(
@@ -4302,6 +4457,8 @@ class BattleEnvV1:
                         "attestation_deadline_tick": self._canonical_tick(item.attestation_deadline_native_tick),
                     },
                 )
+        if resolved:
+            self._pending_abilities[:] = [p for p in self._pending_abilities if p.status in _ABILITY_PENDING_STATUSES]
         return tuple(resolved)
 
     def _potential(self, owner: int, towers: Sequence[TowerStateV1]) -> float:
@@ -4327,6 +4484,9 @@ class BattleEnvV1:
     def _rewards(
         self, before: Sequence[TowerStateV1], after: Sequence[TowerStateV1], terminal: TerminalV1, delta_ticks: int
     ) -> dict[int, float]:
+        # 师生对局的塔血奖励由终局回溯计算，环境零塑形时无需每拍再算两侧势。
+        if not self.shaping_beta and not self.margin:
+            return {0: float(terminal.result_by_owner[0]), 1: float(terminal.result_by_owner[1])}
         result = {0: 0.0, 1: 0.0}
         gamma = math.exp(-delta_ticks / self.shaping_tau_ticks)
         for owner in self.possible_agents:
@@ -4408,7 +4568,7 @@ class BattleEnvV1:
         native_tick = int(raw["tick"])
         observed_tick = self._canonical_tick(native_tick)
         items: list[EntityStateV1] = []
-        for entity_id, item in sorted(self._raw_entity_map(raw, rich_context=rich_context).items()):
+        for entity_id, item in sorted(rich_context.arena_entities.items()):
             rich_item = rich_context.item_for_raw(item)
             if rich_item.entity_key not in rich_context.visible_keys:
                 continue
@@ -4542,9 +4702,7 @@ class BattleEnvV1:
                     str(int(card["cardId"])): int(card["handIndex"]) for card in native_player.get("hand", ())
                 }
                 player_metadata["hand_runtime_by_slot"] = {
-                    str(int(card["handIndex"])): dict(
-                        self._hand_runtime_contract(card, form_aliases=form_aliases, owner=owner)
-                    )
+                    str(int(card["handIndex"])): self._hand_runtime_contract(card, form_aliases=form_aliases, owner=owner)
                     for card in native_player.get("hand", ())
                 }
                 player_metadata["native_hand_capacity"] = 4
@@ -4652,7 +4810,7 @@ class BattleEnvV1:
         # 特殊塔仍需检查完整的原生塔兵遥测。
         if any(self._configured_tower_troop_id(o) in {159_000_002, 159_000_004} for o in (0, 1)):
             self._extract_towers(raw, rich_context=context)
-        truncated = self._truncated or bool(raw.get("truncated")) or self._visible_entity_count(raw, context) > self.entity_limit
+        truncated = self._truncated or bool(raw.get("truncated")) or len(context.arena_entities) > self.entity_limit
         cutoff = max(0, tick - self.event_window_ticks)
         events = [e for e in self._events if e.tick >= cutoff and e.event_type == "action_executed" and e.card_id is not None]
         return {
@@ -4668,6 +4826,8 @@ class BattleEnvV1:
         self, owner: int | None, tick: int, hidden_entity_ids: frozenset[int] = frozenset()
     ) -> tuple[EventV1, ...]:
         cutoff = max(0, tick - self.event_window_ticks)
+        if owner in (0, 1) and not hidden_entity_ids:
+            return tuple(event for event in self._visible_events[owner] if event.tick >= cutoff)
         result: list[EventV1] = []
         for event in self._events:
             if event.tick < cutoff or not self._event_visible_to(event, owner, hidden_entity_ids):
@@ -4781,8 +4941,10 @@ class BattleEnvV1:
         else:
             rich_context = self._rich_context(raw)
             towers = self._extract_towers(raw, rich_context=rich_context)
+            entities = None
+            raw_entity_count = len(rich_context.arena_entities)
+        if entities is None:
             entities = self._entities(raw, rich_context=rich_context)
-            raw_entity_count = self._visible_entity_count(raw, rich_context)
             self._fair_scene_cache_identity = scene_identity
             self._fair_scene_cache = (rich_context, towers, entities, raw_entity_count)
         visible_events = self._events_for(owner, tick)

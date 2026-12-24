@@ -7,32 +7,42 @@ import pytest
 from native_runner.training.replay252k import duel, ladder, tactics, volume
 
 
-@pytest.mark.parametrize("wins,passed", [(0, False), (400, False), (401, True), (500, True)])
-def test_gate_counts_draws_and_requires_more_than_eighty(wins, passed):
-    assert ladder.verdict(dict(hog_wins=wins, general_wins=0, draws=500 - wins))["passed"] is passed
-    for bad in (-1, 0.5, True, 501):
+@pytest.mark.parametrize("mirror", [True, False])
+@pytest.mark.parametrize("wins,passed", [(0, False), (1638, False), (1639, True), (2048, True)])
+def test_gate_counts_draws(wins, passed, mirror):
+    stats = dict(hog_wins=wins, general_wins=0, draws=2048 - wins)
+    assert ladder.verdict(stats, mirror=mirror)["passed"] is passed
+    for bad in (-1, 0.5, True, 2049):
         with pytest.raises(ValueError):
-            ladder.verdict(dict(hog_wins=bad, draws=0, general_wins=500 - bad))
+            ladder.verdict(dict(hog_wins=bad, draws=0, general_wins=2048 - bad))
+
+
+def test_evaluation_version_and_batches():
+    report = dict(matches=2048, width=1024, evaluation=dict(version=2, games=2048, batches=[1024, 1024]))
+    assert volume.evaluation_target(report) == 2048
+    assert volume.evaluation_target(dict(matches=500)) == 500
+    for bad in (dict(matches=2048), dict(report, matches=500), dict(report, width=32),
+                dict(report, evaluation=dict(report["evaluation"], batches=[2048]))):
+        with pytest.raises(ValueError):
+            volume.evaluation_target(bad)
+    old = dict(hog_wins=400, draws=0, general_wins=100)
     with pytest.raises(ValueError):
-        ladder.verdict(dict(hog_wins=401, general_wins=98, draws=0))
+        ladder.verdict(old)
+    assert ladder.verdict(old, target=500, mirror=True)["passed"]
+    assert not ladder.verdict(old, target=500)["passed"]
 
 
 def test_paired_trajectories_exclude_both_frozen_sides():
-    side = np.arange(8)
-    count = np.arange(1, 9)
-    info = np.repeat(side, count)[:, None]
-    values = np.arange(len(info))[:, None]
-    arrays = side[:, None], info, values, values + 100, values + 200
-    hist, ids, memory, stats, legal = ladder.hog_rows(arrays)
-    np.testing.assert_array_equal(hist[:, 0], [0, 3, 4, 7])
-    np.testing.assert_array_equal(ids[:, 0], np.repeat(np.arange(4), [1, 4, 5, 8]))
-    np.testing.assert_array_equal(memory[:, 0], np.r_[0, 6:15, 28:36])
-    np.testing.assert_array_equal(stats, memory + 100)
-    np.testing.assert_array_equal(legal, memory + 200)
-    with pytest.raises(ValueError, match="换边"):
-        ladder.hog_rows((hist[:-1], ids, memory, stats, legal))
-    with pytest.raises(ValueError, match="不完整"):
-        ladder.hog_rows((arrays[0], *(a[1:] for a in arrays[1:])))
+    from native_runner.training.replay252k import batch_games
+
+    assert not hasattr(ladder, "hog_rows")
+    assert not hasattr(duel, "run") and not hasattr(duel, "transfer")
+    plan = ladder.schedule([], 71, True, 1, mirror=True)
+    matches = batch_games.cross_matches([(deck, seed-1, (owner,)) for deck, seed, owner in plan])
+    # 对应原生学习表的前置条件。每组学习侧固定为首局 0 方、次局 1 方。
+    assert [owner for _, owner in matches] == [0, 1] * (volume.ARENA_GAMES // 2)
+    assert all(a.seed == b.seed and a.deck0 == b.deck1 for (a, _), (b, _) in
+               zip(matches[::2], matches[1::2], strict=True))
 
 
 def test_schedule_is_random_but_reproducible(monkeypatch):
@@ -40,7 +50,7 @@ def test_schedule_is_random_but_reproducible(monkeypatch):
     monkeypatch.setattr(ladder, "pool", lambda cards, split: decks if split == "train" else [])
     plan = ladder.schedule([], 71, False, 1)
     assert len(plan) == volume.ARENA_GAMES
-    assert len({s for d, s, o in plan}) == 250
+    assert len({s for d, s, o in plan}) == 512
     assert plan == ladder.schedule([], 71, False, 1)
     for branch, epoch in ((False, 2), (True, 1)):
         other = ladder.schedule([], 71, branch, epoch)
@@ -48,7 +58,7 @@ def test_schedule_is_random_but_reproducible(monkeypatch):
     for (deck, seed, owner), second in zip(plan[::2], plan[1::2], strict=True):
         assert owner == 0 and second == (deck, seed, 1)
     for i in range(0, len(plan), 190):
-        assert len(set(d for d, _, _ in plan[i:i + 190])) == min(95, (500 - i) // 2)
+        assert len(set(d for d, _, _ in plan[i:i + 190])) == min(95, (1024 - i) // 2)
 
 
 def test_real_ladder_split():

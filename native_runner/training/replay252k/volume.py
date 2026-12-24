@@ -12,7 +12,10 @@ import torch
 from . import hog26
 from .training_core import ops
 
-ARENA_GAMES = 500
+ARENA_GAMES = 1024
+LEGACY_ARENA_GAMES = 500
+LEGACY_EVAL_GAMES = 500
+EVAL_GAMES = 2048
 TASKS = ("elixir", "memory", "forecast_1", "forecast_3", "forecast_6", "spell", "first", "offline", "mask")
 REPLAY_RECIPE = dict(version=1, order="paired_mobile", allocation="uncovered_first",
                      max_games=512, max_events=24576, mask_denominator="at_least_primary_own_plays",
@@ -270,13 +273,36 @@ def read(out, report, name):
         raise ValueError("逐局记录数量或摘要不符")
 
 
+def evaluation_target(report):
+    """新报告绑定评估配额、并发宽度和实际批次，旧报告只按原始场数复核。"""
+    if "evaluation" not in report:
+        target = LEGACY_EVAL_GAMES
+    else:
+        target = EVAL_GAMES
+        if (report["evaluation"] != EVALUATION or report.get("width") != ARENA_GAMES):
+            raise ValueError("独立评估配额或并发批次不符")
+    if type(report.get("matches")) is not int or report["matches"] != target:
+        raise ValueError("独立评估场数不符")
+    return target
+
+
+EVALUATION = dict(version=2, games=EVAL_GAMES, batches=[ARENA_GAMES, ARENA_GAMES])
+
+
 def arena_target(recipe, replay_games):
     """只有历史记录未单列博弈配额，按当时的回放场数复核。"""
-    if "arena_games" not in recipe:
+    config = recipe.get("parallel_arena") or {}
+    if not isinstance(config, dict):
+        raise ValueError("并行博弈配方不符")
+    if config.get("version") in (2, 3) or recipe.get("version") == 6:
+        expected = ARENA_GAMES
+    elif "arena_games" not in recipe:
         return replay_games
-    if type(recipe["arena_games"]) is not int or recipe["arena_games"] != ARENA_GAMES:
-        raise ValueError("每轮 PPO 和交叉博弈必须各完成 500 局")
-    return ARENA_GAMES
+    else:
+        expected = LEGACY_ARENA_GAMES
+    if type(recipe.get("arena_games")) is not int or recipe["arena_games"] != expected:
+        raise ValueError(f"每轮 PPO 和交叉博弈必须各完成 {expected} 局")
+    return expected
 
 
 def validate(row, target):

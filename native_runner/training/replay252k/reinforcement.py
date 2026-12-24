@@ -5,7 +5,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import math
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -13,7 +12,7 @@ from torch import nn
 from torch.distributions import Categorical
 
 from native_runner.contracts import ActionKind, ActionV1, ObservationTier, TargetKind
-from native_runner.match_factory import NATIVE_GAMEPLAY_END_TICK, MatchConfig
+from native_runner.match_factory import NATIVE_FINALIZATION_DEADLINE_TICK, NATIVE_GAMEPLAY_END_TICK, MatchConfig
 from native_runner.royaleapi_replay import resolve_native_card
 
 from .hog26 import DECK
@@ -23,7 +22,9 @@ from .training_core import ops
 LEGACY_RECIPE = dict(version=1, results_sha256="11867d786cbe65d7fcb18fc59e20912e92e07a9c47d6ee41ba959df09fb0e142",
                      awr_weight=.1, value_weight=.1, gamma=.9997, gae_lambda=.95, clip=.2,
                      passes=2, batch=64, actor_lr=1e-6, critic_lr=1e-4, target_kl=.02, shaping_beta=.05)
-RECIPE = dict(LEGACY_RECIPE, version=2, mc_mix=.1, drift_guard="all_and_play")
+V2_RECIPE = dict(LEGACY_RECIPE, version=2, mc_mix=.1, drift_guard="all_and_play")
+RECIPE = dict(V2_RECIPE, version=3, shaping_beta=0.)
+RECIPES = (RECIPE, V2_RECIPE, LEGACY_RECIPE)
 
 
 def outcomes(path, tags, train, device):
@@ -44,7 +45,7 @@ def outcomes(path, tags, train, device):
 
 
 class Heads(nn.Module):
-    """训练用价值头及自博弈出牌门。移动端继续使用原有时机模块。"""
+    """训练用价值头及自博弈出牌门。移动端使用同一出牌门。"""
 
     def __init__(self):
         super().__init__()
@@ -53,7 +54,7 @@ class Heads(nn.Module):
         nn.init.zeros_(self.value.weight)
         nn.init.zeros_(self.value.bias)
         nn.init.zeros_(self.gate.weight)
-        nn.init.constant_(self.gate.bias, -2.)
+        nn.init.zeros_(self.gate.bias)
 
 
 class OfflineCritic(nn.Module):
@@ -91,29 +92,15 @@ def offline_loss(heads, hidden, outputs, target, team_result, selected=None):
                               selected, RECIPE["awr_weight"], RECIPE["value_weight"])
 
 
-def environment(workdir, *, stack=None, offline=False):
-    from . import arena_runtime
+def environment(workdir, *, stack):
+    from fl_royale.training import environment as local_environment
+    from native_runner.training.v4.ppo_runtime import ppo_environment_config_v4
+    from . import arena_runtime, x86_arena
 
-    from native_runner.crx_engine.env import CrxEnv
-    from native_runner.training.v4.ppo_runtime import build_ppo_environment_v4, ppo_environment_config_v4
-
-    root = Path(__file__).resolve().parents[2]
-    reference = arena_runtime.baseline()
-    if offline:
-        native, identity, check_reference = stack.enter_context(arena_runtime.independent(workdir, reference))
-    else:
-        native = CrxEnv(root / "crx_engine", workdir, root / "data/competitive_intl",
-                        expected_replay_runtime=reference)
-        try:
-            identity = native.preflight_runtime()
-        except ValueError as error:
-            if arena_runtime.ri.engine_status(reference)["engine_version"] != "16.635.1":
-                raise
-            raise ValueError(f"{error}。独立离线实验可显式使用 --arena fl16-offline，不能用于实战一致性验收") from error
+    native, identity, check = stack.enter_context(x86_arena.independent(workdir, arena_runtime.baseline()))
     config = ppo_environment_config_v4(gamma_per_decision=RECIPE["gamma"], shaping_beta=RECIPE["shaping_beta"])
-    arena = build_ppo_environment_v4(native, config)
-    if offline:
-        arena.check_reference = check_reference
+    arena = local_environment(native, config)
+    arena.check_reference = check
     arena.training_identity = identity
     return arena, identity["sha256"]
 
@@ -385,12 +372,12 @@ def verified_result(env, runtime):
 
 
 def collect(env, model, heads, vocab, match, runtime, *, players=None, actors=None):
-    from native_runner.training.v4.expert import FIRST_POLICY_DECISION_TICK, ticks_until_next_policy_window
+    from native_runner.training.v4.expert import FIRST_POLICY_DECISION_TICK
 
     offline = getattr(env.native, "offline_selfplay", False)
     if offline:
         match = env.native.prepare_training_match(match)
-    obs, _ = env.reset(match_config=match, options=dict(render_mode="headless", decision_ticks=5,
+    obs, _ = env.reset(match_config=match, options=dict(render_mode="headless", decision_ticks=1,
                         event_driven_decisions=False, allow_initial_remaining_runtime_rejections=True))
     policies = players if players is not None else ((model, heads), (model, heads))
     if actors is None:
@@ -404,9 +391,9 @@ def collect(env, model, heads, vocab, match, runtime, *, players=None, actors=No
     lanes = [[], []]
     requests = [{}, {}]
     executed = [{}, {}]
-    for _ in range(2600):
+    for _ in range(NATIVE_FINALIZATION_DEADLINE_TICK):
         tick = obs[0].tick
-        ticks = ticks_until_next_policy_window(tick)
+        ticks = 1
         commands = {}
         for owner in (0, 1):
             if obs[owner].tick != tick or obs[owner].owner != owner:
@@ -425,8 +412,8 @@ def collect(env, model, heads, vocab, match, runtime, *, players=None, actors=No
         obs, rewards, terms, truncs, _ = env.step(commands, record_trace=False, policy_features_only=True,
                                                 deployment_events_only=True)
         if (truncs["__all__"] or any(o.truncated for o in obs.values())
-                or obs[0].tick <= tick or obs[0].tick != obs[1].tick):
-            raise ValueError("自博弈被截断或停滞")
+                or obs[0].tick != tick + 1 or obs[0].tick != obs[1].tick):
+            raise ValueError("自博弈被截断或原生拍不连续")
         if not math.isclose(float(rewards[0]) + float(rewards[1]), 0., abs_tol=1e-6):
             raise ValueError("双侧奖励不符合零和约束")
         for owner, lane in enumerate(lanes):
@@ -459,7 +446,7 @@ def collect(env, model, heads, vocab, match, runtime, *, players=None, actors=No
                 raise ValueError("双侧已执行出牌证据不完整")
             for lane in lanes:
                 finish(lane)
-            game = dict(seed=match.seed, ticks=obs[0].tick, reason=terminal.reason,
+            game = dict(seed=match.seed, decision_ticks=1, ticks=obs[0].tick, reason=terminal.reason,
                         result=list(terminal.result_by_owner), executed=len(seen[0]))
             if offline:
                 if any(sent.keys() != confirmed.keys() for sent, confirmed in zip(requests, executed, strict=True)):
@@ -582,60 +569,117 @@ def score(model, heads, rows):
     return batch.score(model, heads, *next(batch.minibatches(len(rows))))
 
 
-def optimize(model, heads, optimizer, old, values, advantage, played, batches):
+def optimize(model, heads, optimizer, old, values, advantage, played, batches, *, accumulate=False, policy_weight=None):
     """串行和并行共用一次行为复核与更新规则。每次遍历都用最新权重重新打分。"""
     returns = advantage + values
     std = advantage.std(unbiased=False)
     if not torch.isfinite(returns).all() or not torch.isfinite(std) or std < 1e-8:
         raise ValueError("自博弈优势无效")
     normalized = (advantage - advantage.mean()) / std
+    if policy_weight is not None:
+        if policy_weight.shape != normalized.shape or not torch.isfinite(policy_weight).all() or (policy_weight <= 0).any():
+            raise ValueError("破塔后策略样本权重无效")
+        # 正权重作用于裁剪策略项；价值回报、行为复核和 KL 闸均不变。
+        normalized = normalized * (policy_weight / policy_weight.mean())
     with torch.no_grad():
         checked = 0
+        fp32_tail_rows = []
+        fp32_tail_max = []
         for index, logp, value in batches(False):
-            torch.testing.assert_close(logp, old[index], atol=1e-4, rtol=1e-5)
+            reference = old[index]
+            if accumulate:
+                # CUDA graph inference and minibatch rescoring use different
+                # fp32 reduction widths. Keep a hard per-row guard and bound
+                # the number of rows outside the ordinary tolerance.
+                torch.testing.assert_close(logp, reference, atol=2e-4, rtol=1e-5)
+                delta = (logp - reference).abs()
+                tail = ~torch.isclose(logp, reference, atol=1e-4, rtol=1e-5)
+                fp32_tail_rows.append(tail.sum())
+                fp32_tail_max.append(delta.max())
+            else:
+                torch.testing.assert_close(logp, reference, atol=1e-4, rtol=1e-5)
             torch.testing.assert_close(value, values[index], atol=1e-4, rtol=1e-5)
             checked += logp.numel()
         if checked != old.numel() or not torch.isfinite(old).all() or not played.any():
             raise ValueError("行为策略记录不完整")
+        if fp32_tail_rows:
+            count = int(torch.stack(fp32_tail_rows).sum())
+            if count > max(1, checked // 2000):
+                raise ValueError(f"行为概率复核：fp32 误差超限记录过多（{count}/{checked}）")
+            if count:
+                print(f"行为概率复核：fp32 稀少尾差 {count}/{checked}，最大 {float(torch.stack(fp32_tail_max).max()):.8g}", flush=True)
 
     parameters = [*model.parameters(), *heads.parameters()]
     steps = scored = clipped = 0
     total_loss = peak_kl = peak_play = peak_wait = peak_grad = 0.
     stopped = False
+    def commit():
+        norm = nn.utils.clip_grad_norm_(parameters, 1., error_if_nonfinite=True)
+        optimizer.step()
+        return norm.item()
+
     for _ in range(RECIPE["passes"]):
-        for index, logp, value in batches(True):
-            loss, divergence = ops().ppo_loss(logp, value, old[index], normalized[index], returns[index], RECIPE["clip"])
-            with torch.no_grad():
-                # 单独核对真实出牌，防止大量等待把少数选卡和落点的大变化平均掉。
-                # 这里仍为联合概率比，分组后的数值只表示偏移，不是条件分布的 KL。
-                diff = (logp - old[index]).double()
-                relative = diff.expm1()
-                drift = relative - diff
-                mask = played[index]
-                play_count = mask.sum()
-                play = (drift * mask).sum() / play_count.clamp_min(1)
-                wait = (drift * ~mask).sum() / (mask.numel() - play_count).clamp_min(1)
-                fraction = (relative.abs() > RECIPE["clip"]).sum()
-                cost, kl, play, wait, count = torch.stack((loss, divergence, play, wait, fraction)).tolist()
-            if not all(map(math.isfinite, (cost, kl, play, wait))):
-                raise ValueError("PPO 损失或策略偏移异常")
-            peak_kl, peak_play, peak_wait = max(peak_kl, kl), max(peak_play, play), max(peak_wait, wait)
-            if max(kl, play) > RECIPE["target_kl"]:
-                if not steps:
-                    raise ValueError("采样策略与训练策略不一致")
-                stopped = True
-                break
+        if accumulate:
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            grad = nn.utils.clip_grad_norm_(parameters, 1., error_if_nonfinite=True)
-            optimizer.step()
-            steps += 1
-            peak_grad = max(peak_grad, grad.item())
-            total_loss += cost * logp.numel()
-            scored += logp.numel()
-            clipped += int(count)
+            pass_loss = pass_scored = pass_clipped = 0
+        for index, logp, value, *groups in batches(True):
+            if groups and (not accumulate or len(groups) != 1 or min(groups[0]) <= 0 or sum(groups[0]) != len(logp)):
+                raise ValueError("PPO 合并前向的原始分组无效")
+            sizes = groups[0] if groups else [len(logp)]
+            losses, metrics = [], []
+            for part, scores, estimates in zip(index.split(sizes) if groups else [index], logp.split(sizes),
+                                               value.split(sizes), strict=True):
+                loss, divergence = ops().ppo_loss(scores, estimates, old[part], normalized[part], returns[part],
+                                                  RECIPE["clip"])
+                losses.append(loss)
+                with torch.no_grad():
+                    # 每个原始分组单独检查出牌与等待偏移，禁止用合并均值掩盖局部异常。
+                    diff = (scores - old[part]).double()
+                    relative = diff.expm1()
+                    drift = relative - diff
+                    mask = played[part]
+                    play_count = mask.sum()
+                    play = (drift * mask).sum() / play_count.clamp_min(1)
+                    wait = (drift * ~mask).sum() / (mask.numel() - play_count).clamp_min(1)
+                    fraction = (relative.abs() > RECIPE["clip"]).sum()
+                    metrics.append(torch.stack((loss, divergence, play, wait, fraction)))
+            for size, (cost, kl, play, wait, count) in zip(sizes, torch.stack(metrics).tolist(), strict=True):
+                if not all(map(math.isfinite, (cost, kl, play, wait))):
+                    raise ValueError("PPO 损失或策略偏移异常")
+                peak_kl, peak_play, peak_wait = max(peak_kl, kl), max(peak_play, play), max(peak_wait, wait)
+                if max(kl, play) > RECIPE["target_kl"]:
+                    if not steps:
+                        raise ValueError("采样策略与训练策略不一致")
+                    stopped = True
+                    break
+                if accumulate:
+                    pass_loss += cost * size
+                    pass_scored += size
+                    pass_clipped += int(count)
+            if stopped:
+                break
+            if accumulate:
+                # 按原始组决策数加权，只遍历一次共享计算图，整遍结束才提交。
+                sum(x * (n / old.numel()) for x, n in zip(losses, sizes, strict=True)).backward()
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                peak_grad = max(peak_grad, commit())
+                steps += 1
+                total_loss += cost * logp.numel()
+                scored += logp.numel()
+                clipped += int(count)
         if stopped:
+            optimizer.zero_grad(set_to_none=True)
             break
+        if accumulate:
+            if pass_scored != old.numel():
+                raise ValueError("并发 PPO 梯度未覆盖整批决策")
+            peak_grad = max(peak_grad, commit())
+            steps += 1
+            total_loss += pass_loss
+            scored += pass_scored
+            clipped += pass_clipped
     if not steps or not peak_grad or (not stopped and scored != old.numel() * RECIPE["passes"]):
         raise ValueError("PPO 有效更新不足")
     return dict(steps=steps, kl=peak_kl, loss=total_loss / scored, early_stop=stopped,
@@ -657,37 +701,11 @@ def update(model, heads, optimizer, rows, rng, *, double=False):
     return optimize(model, heads, optimizer, old, values, adv, torch.as_tensor(batch.played, device=batch.device), batches)
 
 
-def run(env, runtime, model, heads, optimizer, cards, matches, rng, stats, *, seeds=None, sampler=None):
-    vocab = {resolve_native_card(k).card_id: i for i, k in enumerate(cards[1:], 2)}
-    deck = tuple(resolve_native_card(k).card_id for k in DECK)
-    rows, games = [], []
-    model.eval()
-    # 同一采集批次策略固定，副本不参与优化，也不改变主模型与断点的精度。
-    if sampler is None:
-        sampler = Actor.ppo(model, heads)
-    else:
-        sampler.refresh(model, heads)
-    options = {"actors": (sampler, sampler)} if sampler.stream is not None else {}
-    if seeds is None:
-        seeds = rng.choice(2**31 - 1, size=matches, replace=False)
-    for seed in seeds:
-        match = MatchConfig(deck0=deck, deck1=deck, seed=int(seed) + 1, location=15000000)
-        lane, game = collect(env, sampler.model, sampler.heads, vocab, match, runtime, **options)
-        rows.extend(lane)
-        games.append(game)
-    if not all(math.isfinite(x) for x in stats.tolist()) or stats[0].item() <= 0:
-        raise ValueError("离线强化学习监督无效")
-    result = update(model, heads, optimizer, rows, rng, double=not RECIPE.get("shared_fp32", False))
-    count, actor, critic = stats.tolist()
-    return dict(recipe=RECIPE, runtime=runtime, games=games, matches=matches, decisions=len(rows),
-                offline_plays=int(count), awr=actor / count, value_mse=critic / count, **result)
-
-
 def validate(record):
     data = record.get("reinforcement", {})
     games = data.get("games", [])
     identity = data.get("runtime", "")
-    if (data.get("recipe") not in (RECIPE, LEGACY_RECIPE) or len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity)
+    if (data.get("recipe") not in RECIPES or len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity)
             or not games or len(games) != data.get("matches") or len({g["seed"] for g in games}) != len(games)
             or any(not g.get("reason") or g["reason"] == "draw_or_unexposed_tiebreak"
                    or g["ticks"] <= 0 or g["executed"] < 2 or g["result"] not in ([-1, 1], [1, -1], [0, 0])
@@ -698,10 +716,13 @@ def validate(record):
         raise ValueError("强化学习监督、终局或 PPO 更新记录不完整")
 
 
-def restore(state):
+def restore(state, *, audit=False):
+    if state and not audit:
+        from . import neural
+        neural.require_learned(state)
     heads = Heads()
     if state and any(k in state for k in ("rl_heads", "rl_recipe")):
-        if state.get("rl_recipe") not in (RECIPE, LEGACY_RECIPE) or "rl_heads" not in state:
+        if state.get("rl_recipe") not in RECIPES or "rl_heads" not in state:
             raise ValueError("强化学习配方不符")
         if "hog26_tactics" in state:
             from . import tactics
@@ -709,11 +730,18 @@ def restore(state):
             from . import neural
             cfg = state["hog26_tactics"]
             heads.tactics = (neural.NeuralTactics(towers=cfg.get("towers", False), sequence=cfg.get("sequence", False),
-                                                 champion="champion" in cfg)
-                             if cfg["recipe"] == neural.RECIPE else tactics.Tactics())
-            if isinstance(heads.tactics, neural.NeuralTactics):
+                                                 champion="champion" in cfg or "direct_parent" in cfg)
+                             if cfg["recipe"] == neural.RECIPE else tactics.HistoricalWeights())
+            if isinstance(heads.tactics, neural.NeuralTactics) and "direct_parent" not in cfg:
                 heads.tactics.freeze_scout()
+        if "skill_version" in state:
+            from .skills import EXPANSION, Forms, VERSION
+            if state["skill_version"] != VERSION or not hasattr(heads, "tactics"):
+                raise ValueError("技能权重版本或模型不符")
+            if "policy_expansion" in state and state["policy_expansion"] != EXPANSION:
+                raise ValueError("无法识别策略扩容版本")
+            heads.forms = Forms(expanded="policy_expansion" in state)
         heads.load_state_dict(state["rl_heads"])
         if not all(torch.isfinite(p).all() for p in heads.parameters()):
             raise ValueError("强化学习参数异常")
-    return heads
+    return None if audit else heads

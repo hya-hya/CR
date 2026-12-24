@@ -48,8 +48,8 @@ def test_explicit_manifest_never_falls_back(reference, monkeypatch, tmp_path):
 
 
 def test_intl_keeps_layout_guard(reference, tmp_path):
-    with pytest.raises(ValueError, match="布局不兼容"):
-        rl.environment(tmp_path)
+    with pytest.raises(TypeError):
+        rl.environment(tmp_path, stack=None, offline=False)
     with pytest.raises(ValueError, match="布局不兼容"):
         ar.verify_record(reference, "intl", reference["sha256"])
 
@@ -118,3 +118,15 @@ def test_trace_integrity(tmp_path):
         ar.verify_trace(out, game)
     with pytest.raises(ValueError, match="终局拍"):
         ar.verify_trace(out, dict(game, ticks=501))
+
+
+def test_x86_adb_requires_one_authorized_device(monkeypatch):
+    devices = ["first device", "other unauthorized"]
+    monkeypatch.setattr(ar, "_adb", lambda *_: "\n".join(devices))
+    assert ar._select_serial(None) == "first"
+    with pytest.raises(RuntimeError, match="未授权"):
+        ar._select_serial("other")
+    devices.append("second device")
+    with pytest.raises(RuntimeError, match="唯一"):
+        ar._select_serial(None)
+    assert ar._select_serial("second") == "second"

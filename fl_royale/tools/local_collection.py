@@ -20,7 +20,7 @@ def collection(v16):
         spec = specs[cid]
         cards[cid] = dict(name=row["name"], forms=int(row["form_availability"]),
                           level=level-minimum[spec.categorical_features["rarity"]],
-                          cost=int(spec.elixir_cost))
+                          cost=int(spec.elixir_cost), champion=spec.categorical_features["rarity"] == "Champion")
     if v16:
         # 底包 csv_logic/characters/minion_giant_spell.toml、hero_form 和 spells_evolved.csv。
         cards[26000107] = dict(name="MinionGiant", forms=0, level=level-minimum["Rare"], cost=4)

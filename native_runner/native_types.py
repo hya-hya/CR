@@ -12,10 +12,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# ---- 网络默认（socket 协议层已退役；保留仅为 CLI 默认值兼容） ----
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 26789
-
 # ---- 命令生命周期（引擎实测定案） ----
 FIRST_PLAYABLE_TICK = 90
 LIVE_COMMAND_AGE_TICKS = 20

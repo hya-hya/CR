@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import train as t
+from . import neural, train as t
 
 
 def rank(data, roots, output):
@@ -23,10 +23,12 @@ def rank(data, roots, output):
     for root in roots:
         for path in sorted(root.glob("*/best.pt")):
             run = path.parent
-            t.verify_selection(run)
             state, sha = t.load_checkpoint(run, cards, verify_report=False)
             if state["metrics"].get("train_recipe", {}).get("fresh_holdout") is not None:
                 continue
+            if not neural.eligible_opponent(state) or not (run / "train.txt").is_file():
+                continue
+            t.verify_selection(run)
             t.verify_partitions(run, tags, partitions)
             model = t.Policy.from_weights(state["weights"]).cuda().eval()
             specialist = state["metrics"].get("train_recipe", {}).get("hog26_only", False)

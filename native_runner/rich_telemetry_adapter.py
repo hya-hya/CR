@@ -3225,9 +3225,15 @@ class RuntimeProjection:
     domain_evidence: Mapping[str, SemanticEvidenceLevel]
 
     def entity_provenance(self, observed_tick: int) -> SemanticProvenanceV1:
+        # 证据级别与拍号共同决定来源说明。只缓存说明，实体数值和指向仍取自本拍。
+        return self._entity_provenance(tuple(self.domain_evidence.items()), observed_tick)
+
+    @staticmethod
+    @lru_cache(maxsize=1024)
+    def _entity_provenance(evidence, observed_tick: int) -> SemanticProvenanceV1:
         return _field_provenance(
             ENTITY_RUNTIME_SEMANTIC_FIELDS,
-            self.domain_evidence,
+            dict(evidence),
             {
                 "shield_state": ("objects[].shield",),
                 "effect_states": ("objects[].activeEffects",),
@@ -3250,9 +3256,14 @@ class RuntimeProjection:
         )
 
     def tower_provenance(self, observed_tick: int) -> SemanticProvenanceV1:
+        return self._tower_provenance(tuple(self.domain_evidence.items()), observed_tick)
+
+    @staticmethod
+    @lru_cache(maxsize=512)
+    def _tower_provenance(evidence, observed_tick: int) -> SemanticProvenanceV1:
         return _field_provenance(
             TOWER_RUNTIME_SEMANTIC_FIELDS,
-            self.domain_evidence,
+            dict(evidence),
             {
                 "shield_state": ("objects[].shield",),
                 "effect_states": ("objects[].activeEffects",),
@@ -3275,9 +3286,14 @@ class PlayerRuntimeProjection:
     domain_evidence: Mapping[str, SemanticEvidenceLevel]
 
     def provenance(self, observed_tick: int) -> SemanticProvenanceV1:
+        return self._provenance(tuple(self.domain_evidence.items()), observed_tick)
+
+    @staticmethod
+    @lru_cache(maxsize=512)
+    def _provenance(evidence, observed_tick: int) -> SemanticProvenanceV1:
         return _field_provenance(
             PLAYER_RUNTIME_SEMANTIC_FIELDS,
-            self.domain_evidence,
+            dict(evidence),
             {
                 "ability_runtime_states": ("players[].abilityRuntime",),
                 "evolution_runtime_states": ("players[].evolutionRuntime",),

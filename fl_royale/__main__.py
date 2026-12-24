@@ -13,6 +13,7 @@ from .models import ROOT, add_model_arguments, digest, local_catalog
 
 TOOLS = ROOT / "tools"
 DEFAULT_APK = ROOT / "dist/fl-royale.apk"
+APP_RELEASE_CATALOG = ROOT / "build/android-release-catalog.json"
 PACKAGE = "com.firstlight.offline"
 LAUNCHER = "com.firstlight.offline/com.firstlight.offline.ResourceBootstrapActivity"
 
@@ -106,7 +107,7 @@ def _install_and_launch(apk_path: Path, *, adb_bin: str | None, serial: str | No
     # Waydroid 包装脚本只接受 install <文件>，SDK adb 支持 -r。
     options = [] if Path(adb[-1]).name == "waydroid_adb.py" else ["-r"]
     ort_service = apk_path.parent / "fl-ort-x86_64.apk"
-    if ort_service.is_file():
+    if receipt.get("ort_service_apk") and ort_service.is_file():
         abis = subprocess.run(
             [*adb, "shell", "getprop", "ro.product.cpu.abilist64"],
             capture_output=True, text=True, check=False,
@@ -139,7 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, help_text in (
         ("run", "构建（若尚未生成）、安装并在 Waydroid 或安卓设备上启动原版皇室战争离线客户端"),
-        ("check", "核查编译工具链、本仓自训 V4 权重、底包、资源与原生桥版本"),
+        ("check", "核查编译工具链、本地模型权重、底包、资源与原生桥版本"),
         ("prepare", "预编译自训模型与端上运行时，16.635.1 同步打包资源，15 版编译原生桥"),
         ("compat", "生成 16.635.1 资源与推理自检包，可选验证 ARM64 引擎装载"),
         ("build", "打包并签名原版皇室战争离线 APK (dist/fl-royale.apk)"),
@@ -184,6 +185,9 @@ def main(argv: list[str] | None = None) -> None:
         raw = ["run", *raw]
     parser = build_parser()
     args = parser.parse_args(raw)
+    # 发布权重独立于训练的固定起点；显式构建参数仍然优先。
+    if args.command != "pull" and args.catalog is None and args.checkpoint is None and APP_RELEASE_CATALOG.is_file():
+        args.catalog = APP_RELEASE_CATALOG
     build_mod, build_config, _, pull_mod = _load_tools()
 
     if args.command == "pull":

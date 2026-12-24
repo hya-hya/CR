@@ -28,6 +28,8 @@ def behavior(out, game):
     hand_history = []
     seen_windows = set()
     previous_cell = {}
+    last_play = None
+    stats.update(consecutive_same=0, adjacent=0, repeats_after_cycle=0, after_cycle=0)
     stats.update(repeated_four=0, windows_four=0, same_cell=0, return_plays=0, log=0)
     pressure = [None, None]
     towers = {}
@@ -55,6 +57,13 @@ def behavior(out, game):
                 stats["repeated_four"] += int(window in seen_windows)
                 seen_windows.add(window)
             cell = (x // 1000, y // 1000)
+            if last_play is not None:
+                stats["adjacent"] += 1
+                stats["consecutive_same"] += int(last_play == cell)
+            last_play = cell
+            if len(hand_history) >= 6:
+                stats["after_cycle"] += 1
+                stats["repeats_after_cycle"] += int(hand_history[-6] == card)
             if card in previous_cell:
                 stats["return_plays"] += 1
                 stats["same_cell"] += int(cell == previous_cell[card])
@@ -68,6 +77,8 @@ def behavior(out, game):
                     defended[lane] = True
             if card == duel.HOG[0]:
                 stats["hog"] += 1
+                normalized = cell if us else (17 - cell[0], 31 - cell[1])
+                stats[f"hog_cell_{normalized[0]}_{normalized[1]}"] += 1
                 stats["right"] += int(lane == us)
                 if last_lane is not None:
                     stats["next_hog"] += 1
@@ -154,7 +165,7 @@ def summarize(out):
     identity = json.loads((out / "arena-runtime.json").read_text())
     arena_runtime.verify_record(identity, "fl16-offline", report["runtime"])
     games = list(volume.read(out, report["journal"], "duel-1.jsonl.gz"))
-    if (len(games) != volume.ARENA_GAMES or report["transfer"] is not None or report["frozen"] != audit["frozen"]
+    if (len(games) != volume.evaluation_target(report) or report["transfer"] is not None or report["frozen"] != audit["frozen"]
             or audit["matches"] != len(games) or audit["rejected"] != 0
             or audit["executed"] != sum(g["executed"] for g in games)
             or any(audit[k] != v or report[k] != v for k, v in duel.summary(games).items())):
@@ -170,7 +181,12 @@ def summarize(out):
             or any(a[:2] != (b[0], 0) or b[1] != 1 or a[2] != b[2]
                    for a, b in zip(layout[::2], layout[1::2], strict=True))):
         raise ValueError("缺少同种子同卡组换边对")
-    result = dict(total, mean_elixir=total["water_raw"] / (10000 * total["plays"]),
+    cells = {k: total.pop(k) for k in list(total) if k.startswith("hog_cell_")}
+    if cells:
+        modal = max(cells, key=cells.get)
+        total["hog_modal_count"] = cells[modal]
+    result = dict(total, hog_modal_cell=modal.removeprefix("hog_cell_") if cells else None,
+                  mean_elixir=total["water_raw"] / (10000 * total["plays"]),
                   frozen=report["frozen"], runtime=report["runtime"])
     return result, layout, np.array(wins).reshape(-1, 2).mean(1)
 

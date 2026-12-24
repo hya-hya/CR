@@ -163,7 +163,7 @@ public final class AiOpponentPicker {
         final String[] labels = new String[catalog.choices.size()];
         for (int i = 0; i < labels.length; i++) {
             Choice choice = catalog.choices.get(i);
-            labels[i] = choice.label + (availableIds.contains(choice.id) ? "" : "（未安装）");
+            labels[i] = choice.label + (availableIds.contains(choice.id) ? "" : " (not installed)");
         }
         ArrayAdapter<String> adapter = new ArrayAdapter<String>(activity,
                 android.R.layout.simple_list_item_2, android.R.id.text1, labels) {
@@ -188,20 +188,20 @@ public final class AiOpponentPicker {
         };
         final boolean[] chosen = {false};
         AlertDialog dialog = new AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
-                .setTitle("选择对战 AI")
+                .setTitle("Choose an AI Opponent")
                 .setAdapter(adapter, (ignored, which) -> {
                     Choice choice = catalog.choices.get(which);
                     if (!availableIds.contains(choice.id)) {
                         return;
                     }
                     if (rememberImmediately && !rememberSelectedId(activity, catalog, choice.id)) {
-                        Toast.makeText(activity, "无法保存 AI 选择", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(activity, "Could not save the AI selection", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     chosen[0] = true;
                     listener.onSelected(choice.id);
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton("Cancel", null)
                 .create();
         if (onCancelled != null) {
             dialog.setOnDismissListener(ignored -> {
@@ -213,7 +213,7 @@ public final class AiOpponentPicker {
             return;
         }
         // 配卡期间保留对战请求，只有关闭对手列表才取消。
-        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "配置 AI 卡组",
+        dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "Configure AI Deck",
                 (android.content.DialogInterface.OnClickListener) null);
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view ->

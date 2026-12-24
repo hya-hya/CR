@@ -18,12 +18,12 @@ if __package__ in (None, ""):
 import torch
 
 from native_runner.contracts import content_hash
-from native_runner.crx_engine.re import ppo_selfplay as ppo
+from native_runner.crx_engine.re import ppo_archive as ppo
 from native_runner.training.v4.offline_backend import _validated_identity
 from native_runner.training.v4.offline_backend_fl16 import _encode, _identity, _match_payload, prepare_training_match
 from native_runner.training.v4.policy_session import load_policy_v4, resolve_v4_checkpoint
 from native_runner.training.v4.run_files import read_training_checkpoint, training_lock
-from tools.ppo_fl16_common import digest
+from fl_royale.models import digest
 
 try:
     from orjson import loads
@@ -218,7 +218,7 @@ def _read_log(out):
 
 def _audit(out):
     matches, rollouts, updates, starts = _read_log(out)
-    latest = ppo._checkpoint_source(out, None, True)
+    latest = ppo.latest_checkpoint(out)
     count = int(latest.stem.removeprefix("ppo-step-"))
     require(sorted(updates) == list(range(1, count + 1)), "训练日志和已提交轮次不连续")
     recipe, runtime = starts[0]["recipe"], starts[0]["runtime"]

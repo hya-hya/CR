@@ -1,4 +1,4 @@
-"""单卡训练、文件恢复和 PPO 续训边界。"""
+"""单卡训练、文件恢复和历史 PPO 检查点定位。"""
 
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from native_runner.crx_engine.re import ppo_selfplay as ppo
+from native_runner.crx_engine.re import ppo_archive as ppo
 from native_runner.tests.test_training_v4_model import _model
 from native_runner.training.v4 import train_imitation_cache as trainer
 from native_runner.training.v4.checkpoint import save_actor_critic_checkpoint
@@ -77,24 +77,21 @@ def test_recover_preserves_interrupted_log_and_checks_identity(tmp_path):
         recover(source, destination)
 
 
-def test_ppo_resume_restores_rng_step_and_rejects_runtime_change(tmp_path):
-    from types import SimpleNamespace
+def test_ppo_archive_selects_latest_checkpoint_and_rejects_invalid_paths(tmp_path):
+    with pytest.raises(ValueError, match="没有可复核"):
+        ppo.latest_checkpoint(tmp_path)
 
-    model = _model()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
-    path = tmp_path / "ppo-step-00000002.pt"
-    with pytest.raises(ValueError, match="没有"):
-        ppo._checkpoint_source(tmp_path, path, True)
-    save_actor_critic_checkpoint(path, model, optimizer=optimizer, update_step=2,
-                                 training_stage="ppo-selfplay", gamma_per_decision=0.99,
-                                 gae_lambda=0.95, extra={"runtime_sha256": "a"*64})
-    sample = torch.rand(4)
-    with pytest.raises(ValueError, match="训练记录"):
-        ppo._checkpoint_source(tmp_path, path, False)
-    assert ppo._checkpoint_source(tmp_path, path, True) == path
-    args = SimpleNamespace(runtime_sha256="b"*64, lr=1e-5, weight_decay=0.01, gamma=0.99, gae_lambda=0.95)
-    with pytest.raises(ValueError, match="指纹"):
-        ppo._restore_training(path, model, optimizer, args)
-    args.runtime_sha256 = "a"*64
-    assert ppo._restore_training(path, model, optimizer, args) == 2
-    torch.testing.assert_close(torch.rand(4), sample)
+    for step in (2, 11):
+        (tmp_path / f"ppo-step-{step:08d}.pt").touch()
+    latest = tmp_path / "ppo-step-00000011.pt"
+    assert ppo.latest_checkpoint(tmp_path) == latest
+
+    invalid = tmp_path / "ppo-step-12.pt"
+    invalid.touch()
+    with pytest.raises(ValueError, match="异常的 PPO 检查点路径"):
+        ppo.latest_checkpoint(tmp_path)
+    invalid.unlink()
+
+    (tmp_path / "ppo-step-00000012.pt").symlink_to(latest)
+    with pytest.raises(ValueError, match="异常的 PPO 检查点路径"):
+        ppo.latest_checkpoint(tmp_path)

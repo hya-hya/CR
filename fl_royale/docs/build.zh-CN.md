@@ -26,21 +26,22 @@
 ./run_fl_royale.sh pull --serial 127.0.0.1:16384
 ```
 
-## 2. 配置本仓自训模型
+## 2. 核对离线模型
 
-默认只打包一个固定速猪对手 `hog26_tactics`。其 `checkpoint` 和 `sha256` 指定端上运行时所需的 V4 权重，`replay_checkpoint` 和 `replay_sha256` 指定负责蓄水、选牌与落点的速猪权重。两个路径都按清单所在目录解析，构建前会核验两份文件。
+默认构建使用[模型清单](../config/ai_catalog.json)中的两款对手。权重路径相对清单所在目录解析，构建前会核验各自的 SHA-256。
 
-编辑 `fl_royale/config/ai_catalog.json` 配置 1 至 16 个本仓自有管线训练的 V4 `.pt` 权重及其 SHA-256（禁止引入任何外部模型权重），或在运行时通过环境变量 `CKPT=/path/to/checkpoint.pt` / `--checkpoint` 临时指定单个自训权重。
+- FL Royale 师生训练第 7 轮（`hog26_tactics`）使用 `replay_checkpoint` 导出 `replay.npz`，是默认对手。手机和模拟器共用随 APK 打包的规则账本。
+- FirstLight 专精 2（`firstlight_hog26_legacy`）使用 `checkpoint` 导出 `policy.onnx`。在 x86_64 Waydroid 上运行此模型时，请使用与主包同次构建、同签名的 `fl-ort-x86_64.apk`。
 
 ## 3. 核查环境与预编译端上组件
 
-即使在尚未放入游戏底包前，也可独立验证工具链并预编译自训模型 ONNX、原版 C++/ARM64 探针 `libcrprobe-local-app.so` 与端上 Android 运行时：
+即使在尚未放入游戏底包前，也可独立验证工具链并预编译FirstLight ONNX、原版 C++/ARM64 探针 `libcrprobe-local-app.so` 与端上 Android 运行时：
 
 ```bash
-# 核查工具链、自训模型与输入文件状态
+# 核查工具链、模型与输入文件状态
 ./run_fl_royale.sh check
 
-# 预编译自训模型 ONNX + NDK C++ 探针 + Gradle 端上运行时（支持 --offline 纯本地缓存构建）
+# 预编译FirstLight ONNX + NDK C++ 探针 + Gradle 端上运行时（支持 --offline 纯本地缓存构建）
 ./run_fl_royale.sh prepare --offline
 ```
 
@@ -59,4 +60,6 @@
 ./run_fl_royale.sh run --adb ~/Android/Sdk/platform-tools/adb --serial <设备序列号>
 ```
 
-构建完成后 `inspect_apk` 会自动核验包名（`com.firstlight.offline`）、离线无网络权限、纯 `arm64-v8a` 原生库集合、`libg.so`/`libcrprobe.so` 摘要、热更资源包摘要及全部内置自训模型摘要。
+构建完成后 `inspect_apk` 会自动核验包名（`com.firstlight.offline`）、离线无网络权限、纯 `arm64-v8a` 原生库集合、`libg.so`/`libcrprobe.so` 摘要、热更资源包摘要及全部内置模型摘要。
+
+离线对战通过应用进程内的 JNI 交换观测和动作。Waydroid 的独立推理服务通过 Android Binder 通信。APK 检查同时拒绝旧的 TCP 对战客户端类。

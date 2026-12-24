@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import importlib
 import re
 
 from fl_royale.tools.engine_profiles import V16
@@ -14,7 +12,6 @@ from ...native_types import RunnerError
 
 _ENGINE_HASHES = {"arm64-v8a": V16.libg_sha256, "x86_64": ENGINE_16_635_1_SHA256}
 _HEX = re.compile(r"[0-9a-f]{64}")
-_FACTORY = re.compile(r"([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*):([a-zA-Z_]\w*)", re.ASCII)
 _REQUIRED = (
     "describe", "create_match", "step", "observe_atomic", "observe",
     "queue_hand_action_at", "queue_ability_action_at", "verify_training_result",
@@ -93,20 +90,3 @@ class _PinnedOfflineBackend:
         if result is not True:
             raise RunnerError("离线后端未确认本局训练结果")
         self._verify_identity()
-
-
-@contextmanager
-def open_offline_backend(spec: str):
-    """只加载用户显式指定的受信任本地工厂；不搜索或下载插件。"""
-    match = _FACTORY.fullmatch(spec)
-    if not match:
-        raise RunnerError("离线后端格式为 Python模块:工厂函数")
-    module, attribute = match.groups()
-    try:
-        factory = getattr(importlib.import_module(module), attribute)
-    except (ImportError, AttributeError) as error:
-        raise RunnerError(f"无法加载本地离线后端 {spec}：{error}") from error
-    if not callable(factory):
-        raise RunnerError(f"离线后端工厂不可调用：{spec}")
-    with factory() as native:
-        yield _PinnedOfflineBackend(native)

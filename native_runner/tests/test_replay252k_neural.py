@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from native_runner.training.replay252k import batch_actor, duel, ladder, neural, tactics
-from tools.train_hog26_neural import labels
+from tools.hog26_scout_metrics import labels
 
 
 def test_public_events_causal_and_incremental():
@@ -68,11 +68,11 @@ def test_neural_scores_ignore_legacy_preferences(sequence):
 def test_mirror_uses_same_deck_and_disjoint_owners():
     plans = [ladder.schedule([], 29121, cross, 1, mirror=True) for cross in (False, True)]
     for plan in plans:
-        assert len(plan) == 500 and len(set(plan)) == 500
+        assert len(plan) == 1024 and len(set(plan)) == 1024
         for (deck, seed, owner), second in zip(plan[::2], plan[1::2], strict=True):
             assert deck == duel.HOG and owner == 0 and second == (deck, seed, 1)
     assert set(plans[0]).isdisjoint(plans[1])
-    assert ladder.MIRROR["min_wins"] == 400
+    assert ladder.MIRROR["min_wins"] == 1639
 
 
 def test_neural_prior_must_be_absent():

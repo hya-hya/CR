@@ -20,40 +20,69 @@ class CapturedNative:
     def observe(self): return self.capture["ordinary"]
 
 from fl_royale.duel_policy import DuelPolicy
-from local_cards import CARDS, LEVEL, TOWERS
+from fl_royale.hog26_deck import STRIDE, TEACHER_FIRST, LIMIT
+if __package__:
+    from fl_royale.tools.local_collection import collection
+    LEVEL, CARDS, TOWERS = collection(True)
+else:
+    from local_cards import CARDS, LEVEL, TOWERS
+
+
+def policy_environment(native, match):
+    if __package__:
+        from fl_royale.tools.engine_profiles import V16
+        ruleset_id = V16.ruleset_id
+    else:
+        from fl_royale.runtime_profile import RULESET_ID
+        ruleset_id = RULESET_ID
+    from native_runner.battle_env import BattleEnvV1
+    from native_runner.match_factory import MatchConfig
+    from native_runner.training.v4.factory import production_semantic_bundle
+    bundle=production_semantic_bundle()
+    capture = native.capture
+    decks = [tuple(row["cardId"] for row in player["deck"]) for player in capture["ordinary"]["players"]]
+    if LEVEL == 16:
+        if __package__:
+            from .local_v16 import LocalBattleEnv
+        else:
+            from local_v16 import LocalBattleEnv
+    env_type = LocalBattleEnv if LEVEL == 16 else BattleEnvV1
+    environment = env_type(native=native,
+        card_catalog=bundle.native_card_catalog,semantic_subset_contract=bundle.semantic_subset_contract,
+        ruleset_id=ruleset_id,
+        include_native_digest=False)
+    availability=[tuple(int(row.get("el",0)) for row in match["battle"][f"deck{owner}"]["sp"])
+                  if match else (0,)*8 for owner in (0,1)]
+    if match and any(tuple(row["d"] for row in match["battle"][f"deck{owner}"]["sp"])!=decks[owner] for owner in (0,1)):
+        raise ValueError("Native deck differs from the configured local match")
+    observations, _ = environment.reset(match_config=MatchConfig(deck0=decks[0],deck1=decks[1],king_tower_level=LEVEL,
+        seed=match["rndSeed"] if match else 1, level_cap=LEVEL, minimum_card_level=LEVEL,
+        deck0_form_availability=availability[0],deck1_form_availability=availability[1],
+        tower_troop0_id=match["battle"]["deck0"]["sc"][0]["d"] if match else 159000000,
+        tower_troop1_id=match["battle"]["deck1"]["sc"][0]["d"] if match else 159000000),
+        options={"render_mode":"native-render","decision_ticks":STRIDE,"event_driven_decisions":False})
+    return environment, observations
 
 
 class MobileFair(DuelPolicy):
-    def __init__(self, capture, actor=1, match=None):
-        from fl_royale.runtime_profile import RULESET_ID
-        from native_runner.battle_env import BattleEnvV1
-        from native_runner.match_factory import MatchConfig
-        from native_runner.training.v4.factory import production_semantic_bundle
-        bundle=production_semantic_bundle()
+    def __init__(self, capture, actor=1, match=None, *, direct=False):
         self.native = CapturedNative(capture)
-        decks = [tuple(row["cardId"] for row in player["deck"]) for player in capture["ordinary"]["players"]]
+        self.environment, observations = policy_environment(self.native, match)
+        if direct:
+            self.actor = actor
+            self.observation = observations[actor]
+            return
+        tensorizer = None
         if LEVEL == 16:
-            from local_v16 import LocalBattleEnv, local_tensorizer
-        env_type = LocalBattleEnv if LEVEL == 16 else BattleEnvV1
-        self.environment = env_type(native=self.native,
-            card_catalog=bundle.native_card_catalog,semantic_subset_contract=bundle.semantic_subset_contract,
-            ruleset_id=RULESET_ID,
-            include_native_digest=False)
-        availability=[tuple(int(row.get("el",0)) for row in match["battle"][f"deck{owner}"]["sp"])
-                      if match else (0,)*8 for owner in (0,1)]
-        if match and any(tuple(row["d"] for row in match["battle"][f"deck{owner}"]["sp"])!=decks[owner] for owner in (0,1)):
-            raise ValueError("Native deck differs from the configured local match")
-        observations, info = self.environment.reset(match_config=MatchConfig(deck0=decks[0],deck1=decks[1],king_tower_level=LEVEL,
-            seed=match["rndSeed"] if match else 1, level_cap=LEVEL, minimum_card_level=LEVEL,
-            deck0_form_availability=availability[0],deck1_form_availability=availability[1],
-            tower_troop0_id=match["battle"]["deck0"]["sc"][0]["d"] if match else 159000000,
-            tower_troop1_id=match["battle"]["deck1"]["sc"][0]["d"] if match else 159000000),
-            options={"render_mode":"native-render","decision_ticks":5,"event_driven_decisions":False})
-        tensorizer = local_tensorizer(self.environment.episode_config, actor) if LEVEL == 16 else None
+            if __package__:
+                from .local_v16 import local_tensorizer
+            else:
+                from local_v16 import local_tensorizer
+            tensorizer = local_tensorizer(self.environment.episode_config, actor)
         super().__init__(self.environment, observations, actor, tensorizer=tensorizer)
 
     def observe(self, capture):
-        if int(capture["tick"]) != int(self.environment.raw_observation["tick"])+5:
+        if int(capture["tick"]) != int(self.environment.raw_observation["tick"])+STRIDE:
             raise ValueError("Expected contiguous five-tick capture")
         self.native.capture = capture
         observations, *_ = self.environment.step({},record_trace=False,observation_owners=(self.actor,),policy_features_only=True)
@@ -115,17 +144,13 @@ def create_match(deck_json,ai_id,opponent_json="",default_deck="mirror"):
         return cards,equipped,choices,tower
     player=json.loads(deck_json)
     human=decode(player)
-    if ai_id == "hog26_tactics":
-        from replay_policy import Hog26Policy
-        if LEVEL != 16:
+    if ai_id == "hog26_tactics" or (not opponent_json and default_deck == "hog26"):
+        from fl_royale.hog26_deck import DECK, FORMS
+        if ai_id == "hog26_tactics" and LEVEL != 16:
             raise ValueError("速猪局势模型要求 FL16 速猪卡组")
-        enemy=decode(list(Hog26Policy.deck))
+        enemy=decode({"cards":DECK, "forms":FORMS, "active":FORMS})
     elif opponent_json:
         enemy=decode(json.loads(opponent_json))
-    elif default_deck == "hog26":
-        # 觉醒、英雄、百搭槽分别装加农炮、火枪手和骷髅兵。
-        hog=(27000000,26000014,26000010,26000021,28000000,26000038,26000030,28000011)
-        enemy=decode({"cards":hog,"forms":[int(CARDS[card]["forms"]) for card in hog],"active":[1,2,1,0,0,0,0,0]})
     elif default_deck == "mirror": enemy=human
     else: raise ValueError("未知的模型卡组")
     payload=MatchConfig(deck0=human[0],deck1=enemy[0],deck0_form_availability=human[1],deck1_form_availability=enemy[1],
@@ -157,7 +182,7 @@ class DeviceNative(CapturedNative):
         if text is None: raise RuntimeError("Initial native frame unavailable")
         super().__init__(json.loads(str(text)))
     def observe(self):
-        text=self.runtime.nextFrame(self.generation,int(self.capture["tick"])+5)
+        text=self.runtime.nextFrame(self.generation,int(self.capture["tick"])+STRIDE)
         if text is None: raise RuntimeError("Native frame stream ended before result")
         self.capture=json.loads(str(text))
         return self.capture["ordinary"]
@@ -169,6 +194,9 @@ class DeviceNative(CapturedNative):
         card=next(row["cardId"] for row in hand if row["handIndex"]==action.hand_index)
         receipt=json.loads(str(self.runtime.queueAction(self.generation,observed,due,action.hand_index,card,action.x,action.y,False,0,0)))
         if not receipt.get("ok"): raise RuntimeError(receipt)
+        if receipt.get("formCode"):
+            from java import jclass
+            jclass("android.util.Log").i("FirstlightLocal", "特殊形态入队 " + json.dumps(receipt, separators=(",",":")))
         if getattr(self,"replay",None) is not None:
             self.replay.pending[card]=(receipt["executeTick"],action.x,action.y)
         return receipt
@@ -185,20 +213,16 @@ def run_device_match(generation,schema_json,match_json):
     import time
     runtime=jclass("com.firstlight.offline.LocalBattleRuntime")
     native=DeviceNative(generation,runtime)
-    adapter=MobileFair(native.capture,match=json.loads(match_json))
+    schema=json.loads(schema_json)
+    tactics = schema["opponentId"] == "hog26_tactics"
+    adapter=MobileFair(native.capture,match=json.loads(match_json),direct=tactics)
     adapter.native=native
     adapter.environment.native=native
-    schema=json.loads(schema_json)
     replay=None
-    tactics = schema.get("opponentId") == "hog26_tactics"
     if tactics:
         from replay_policy import Hog26Policy
         replay = Hog26Policy.load(schema["apkPath"])
         native.replay = replay
-    elif schema.get("opponentId")=="replay252k":
-        from replay_policy import ReplayPolicy
-        replay=ReplayPolicy.load(schema["apkPath"])
-        native.replay=replay
     decisions=0
     seen_plays=set()
     seen_forms=set()
@@ -206,29 +230,32 @@ def run_device_match(generation,schema_json,match_json):
     plays=[0,0]
     start=time.perf_counter()
     while not adapter.observation.terminal.ended:
-        adapter.batch=adapter.tensorizer.tensorize(adapter.observation)
+        if not tactics:
+            adapter.batch=adapter.tensorizer.tensorize(adapter.observation)
         tick=adapter.observation.tick
         actions={}
-        if tactics:
+        if replay is not None:
             raw = native.capture["ordinary"]
             if raw["tick"] != tick or native.public_card_play_events_from_combat_ring:
-                raise ValueError("速猪局势模型需要同拍 FL16 原生普通帧")
+                raise ValueError("回放策略需要同拍原生内存观测")
             board = replay.observe_board(raw)
-        elif replay is not None and not native.public_card_play_events_from_combat_ring:
-            replay.observe_rotation(native.capture["ordinary"]["players"],tick)
-        if tick>=90:
-            if tactics:
-                decision = replay.decide(adapter, board, raw["players"][1]["elixirRaw"])
-                if tick % 100 == 0 or decision["gate"]:
-                    log.i("FirstlightLocal", f"Hog26 tick={tick} history={replay.count-1} actions={replay.used}")
+            action = replay.native_action(adapter.observation, board, raw["players"][1]["elixirRaw"])
+            from native_runner.native_types import AbilityAction
+            if isinstance(action, AbilityAction):
+                receipt = native.queue_ability_action_at(action, execute_in_ticks=1)
+                log.i("FirstlightLocal", f"火枪手技能请求 tick={tick} receipt={receipt}")
+                # 此命令不消耗手牌，继续读取下一决策拍；不重复入队。
+                decisions += 1
             else:
-                inputs=adapter.ordered_inputs(schema)
-                decision=json.loads(str(runtime.infer(generation,tick,inputs)))
-            if replay is not None and not tactics:
-                before=replay.used
-                decision=replay.choose(adapter,decision)
-                if replay.used!=before:
-                    log.i("FirstlightLocal",f"Replay252k tick={tick} history={replay.count-1} actions={replay.used}")
+                actions = {1: (action,)}
+                decisions += 1
+            if tick % 100 == 0 or getattr(action, "hand_slot", None) is not None:
+                tracking = json.dumps(replay.opponent.summary(), separators=(",", ":"))
+                log.i("FirstlightLocal", f"Hog26 tick={tick} history={replay.count-1} actions={replay.used} "
+                      f"public_enemy_cells={replay.public_enemy_cells} opponent={tracking}")
+        elif TEACHER_FIRST <= tick < LIMIT:
+            inputs=adapter.ordered_inputs(schema)
+            decision=json.loads(str(runtime.infer(generation,tick,inputs)))
             decoded=adapter.decode(decision)
             actions={1:decoded.actions}
             decisions+=1

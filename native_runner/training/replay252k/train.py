@@ -1,4 +1,4 @@
-"""全卡组事件模型。固定测试局，默认按四种移动端历史下的平均联合命中率选模。"""
+"""单轮离线回放监督、历史模型验证与测试。"""
 
 import argparse
 import fcntl
@@ -7,7 +7,6 @@ from copy import deepcopy
 import hashlib
 import json
 import math
-import time
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +15,7 @@ from torch.nn import functional as F
 
 from . import arena_runtime, boundary, duel, hog26, ladder, reinforcement as rl, round_games, spells, volume
 from .fresh_holdout import scratch_partition
-from . import quality, training_core
+from . import adaptation, neural, quality, training_core
 from .mode_balance import load_modes
 from .tail_balance import first_play_counts, tail_weights
 from .model import PlacementMemory, Policy, RotationContext, confidence_head, cuts
@@ -102,20 +101,36 @@ def load_checkpoint(run, cards, *, verify_report=True):
 
 def pack(z, n, mobile, device, *, max_events=None):
     """移除不可见事件后重算位置与间隔，保留真实落点供监督。"""
-    match = np.repeat(np.arange(len(n)), n)
-    if mobile:
-        keep = z[:, 0] != 1
-        match, z = match[keep], z[keep]
-    lengths = np.bincount(match, minlength=len(n))
-    pos = np.arange(len(z)) - (lengths.cumsum() - lengths)[match] + 1
-    gap = np.diff(z[:, 3], prepend=0)
-    gap[pos == 1] = z[pos == 1, 3]
-    rows = np.column_stack((z[:, :3], z[:, 3] // 20, np.searchsorted(cuts, gap), pos, z[:, 3]))
+    if n.ndim != 1 or (n < 0).any() or n.sum() != len(z):
+        raise ValueError("回放局长与事件总数不符")
     width = int(n.max()) if max_events is None else max_events
+    if (n > width).any():
+        raise ValueError("回放事件超出填充宽度")
     table = torch.zeros((len(n), width + 2, 7), dtype=torch.int32, device=device)
-    table[torch.as_tensor(match, device=device), torch.as_tensor(pos, device=device)] = torch.as_tensor(
-        rows, dtype=torch.int32, device=device
-    )
+    bounds = torch.tensor(cuts, dtype=torch.int32, device=device)
+    # 按完整回放分段上传，限制临时索引显存。空局及仅含技能的局仍占原来的行。
+    start = 0
+    for base in range(0, len(n), 4096):
+        sizes = n[base:base + 4096]
+        stop = start + int(sizes.sum())
+        events = torch.as_tensor(z[start:stop], device=device, dtype=torch.int32)
+        start = stop
+        lengths = torch.as_tensor(sizes, device=device, dtype=torch.long)
+        match = torch.arange(len(sizes), device=device).repeat_interleave(lengths, output_size=len(events))
+        if mobile:
+            visible = (events[:, 0] != 1).nonzero().flatten()
+            events, match = events[visible], match[visible]
+        if not len(events):
+            continue
+        ids = torch.arange(len(events), device=device)
+        first = torch.ones_like(match, dtype=torch.bool)
+        first[1:] = match[1:] != match[:-1]
+        pos = ids - torch.where(first, ids, 0).cummax(0).values + 1
+        ticks = events[:, 3]
+        gap = torch.where(first, ticks, ticks - ticks.roll(1))
+        rows = torch.stack((*events[:, :3].unbind(1), ticks // 20,
+                            torch.searchsorted(bounds, gap, out_int32=True), pos.int(), ticks), 1)
+        table[base + match, pos] = rows
     return table
 
 
@@ -484,6 +499,10 @@ def verify_selection(out):
     state = torch.load(out / "best.pt", weights_only=True, map_location="cpu")
     for row in rows:
         quality.verify(out, row, state, MOBILE_SCENARIOS)
+        if "native_adaptation" in state or "native_adaptation" in row.get("train_recipe", {}):
+            adaptation.verify(state["native_adaptation"])
+            if state["native_adaptation"] != row["train_recipe"].get("native_adaptation"):
+                raise ValueError("局势训练证据与权重不一致")
         if "champion_training" in state or "champion_training" in row.get("train_recipe", {}):
             from . import champion
             if (state.get("champion_training") != champion.evidence(out)
@@ -494,7 +513,7 @@ def verify_selection(out):
         with (out / "train.txt").open() as f:
             target = sum(1 for _ in f)
         if (target <= 0 or state.get("round_games") != target
-                or state.get("duel_recipe") not in (duel.LEGACY_RECIPE, duel.RECIPE, rl.RECIPE)):
+                or state.get("duel_recipe") not in (duel.LEGACY_RECIPE, duel.RECIPE, rl.V2_RECIPE, rl.RECIPE)):
             raise ValueError("整轮场数或配方不符")
         with (out / "hog26_train.txt").open() as f:
             hog_tags = f.read().splitlines()
@@ -538,7 +557,7 @@ def verify_selection(out):
             "reinforcement" in row or "ppo_matches" in row.get("train_recipe", {}) for row in rows):
         if "rl_heads" not in state:
             raise ValueError("缺少强化学习参数")
-        rl.restore(state)
+        rl.restore(state, audit=True)
         if not aligned:
             for row in rows:
                 rl.validate(row)
@@ -606,25 +625,21 @@ def fresh_policy(*, placement_memory):
 
 def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arena", choices=("intl", "fl16-offline"), default="intl",
-                        help="国际服原生训练或独立 16.635.1 离线实验（32 局并发）")
+    parser.add_argument("--arena", choices=("fl16-x86",), default="fl16-x86",
+                        help="本机 x86_64 离线环境预检")
     parser.add_argument("--data", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--benchmark", type=Path, help="上一版在固定测试集的逐局计数文件")
     parser.add_argument("--refine-from", type=Path, help="从同一划分的本仓卡组模型继续低学习率训练")
-    parser.add_argument("--duel-ranking", type=Path, help="本仓固定验证集复算排名，默认取缓存旁的 duel-ranking.json")
     parser.add_argument("--rl-replays", type=Path, default=Path("/data/IL_Replay/replays"),
                         help="固定对局终局奖励的原始回放目录")
     parser.add_argument("--hog26-variants", type=Path, help="仅扩充专精训练分区，按原版速猪验证选轮")
     parser.add_argument("--hog26-only", action="store_true", help="只从已有权重进行速猪后训练")
-    parser.add_argument("--hog26-tactics", action="store_true", help="在已校准的速猪模型上学习实时局势并逐批衰减人工初值")
-    parser.add_argument("--hog26-ladder", action="store_true", help="速猪对随机终极冠军卡组，同策略与冻结对手两阶段 PPO")
-    parser.add_argument("--frozen-hog", type=Path, help="纯神经专精，固定与旧最强速猪同卡组换边")
-    parser.add_argument("--clean-hog", type=Path, help="首次迁移时恢复人工校准前的投影层")
-    parser.add_argument("--champion-wins", type=Path, help="用直接父模型交叉训练的原生胜局补训局势网络")
+    parser.add_argument("--frozen-hog", type=Path, help="纯神经专精，核对已测试的冻结速猪来源")
+    parser.add_argument("--arena-snapshot", type=Path, nargs=2, metavar=("ORIGIN", "REMATCH"),
+                        help="从已复测的第235次强化快照继续，核对上游分区和独立换边原始记录")
+    parser.add_argument("--native-plays", type=Path, help="追加二十万组原生局势选牌与落点监督")
     parser.add_argument("--champion-replays", type=Path, help="纯神经速猪补训终极冠军胜局与出牌时机")
-    parser.add_argument("--neural-warm", type=Path, help="原生胜局训练的全新神经动作头")
-    parser.add_argument("--pace-search", action="store_true", help="天梯换边组内进行反向扰动，按速猪胜负学习出牌时机")
     parser.add_argument("--post-train", action="store_true",
                         help="从 --refine-from 的已测试模型强化全卡组，增加优势加权与父策略约束")
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数，默认 1")
@@ -653,28 +668,22 @@ def argument_parser():
     parser.add_argument("--actor-weight", type=float, default=1.0, help="第二方普通出牌主损失权重")
     parser.add_argument("--fresh-holdout", type=int, help="从原训练分区划出独立保留集，从零训练专用")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--dev-only", action="store_true", help="训练只做验证，候选选定后再测试")
     mode.add_argument("--finalize", action="store_true", help="对已选定的验证最优权重首次测试")
     mode.add_argument("--check-arena", action="store_true", help="仅核验全量训练场，不开始训练")
     mode.add_argument("--evaluate-only", action="store_true", help="复核已有目录中的最优权重和测试局")
     mode.add_argument("--pause-before-arena", action="store_true", help="单轮训练在原生博弈前保存断点并暂停")
-    mode.add_argument("--resume-before-arena", type=Path, help="从单轮离线断点进入原生博弈，写入新目录")
-    mode.add_argument("--resume-games", action="store_true", help="原地恢复单轮原生博弈的最近完整更新")
     return parser
 
 
 def _train(stack):
     parser = argument_parser()
     args = parser.parse_args()
+    args.arena = "fl16-offline"  # 配方保留已存在的离线类型，运行身份记录真实 ABI。
     if args.post_train and (not args.refine_from or args.hog26_only or args.fresh_holdout is not None
                             or args.finalize or args.evaluate_only or args.check_arena):
         parser.error("--post-train 需要 --refine-from，且仅用于全卡组训练")
-    if args.resume_games:
-        args.resume_before_arena = args.out
-    staged = args.pause_before_arena or args.resume_before_arena is not None
-    if staged and (args.epochs != 1 or args.ema_decay):
-        parser.error("博弈前断点仅用于单轮、无 EMA 的训练")
-    checkpointed = args.epochs == 1 and not args.ema_decay
+    if args.pause_before_arena and (args.epochs != 1 or args.ema_decay):
+        parser.error("离线回放断点仅用于单轮、无 EMA 的训练")
     if args.hog26_variants and not args.hog26_only:
         parser.error("扩样清单仅适用于 --hog26-only")
     if args.hog26_only:
@@ -696,13 +705,15 @@ def _train(stack):
         training_core.ops()
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as workdir, ExitStack() as check_stack:
-            arena, _ = rl.environment(Path(workdir), stack=check_stack, offline=args.arena == "fl16-offline")
-            if args.arena == "fl16-offline":
-                round_games.preflight(arena)
+            arena, _ = rl.environment(Path(workdir), stack=check_stack)
+            round_games.preflight(arena)
         print(json.dumps(arena.training_identity, ensure_ascii=False, indent=2))
         return
     if args.data is None or args.out is None:
         parser.error("训练和评估需要 --data 和 --out")
+    if not (args.pause_before_arena or args.evaluate_only or args.finalize):
+        parser.error("旧全卡组和速猪奖励对局已退役。离线回放可用 --pause-before-arena 保存未完成断点，"
+                     "师生奖励训练使用 python -m fl_royale.train_rewards")
     if args.epochs < 1 or digest(args.data) != DATA_SHA:
         parser.error("需要原始 252238 局缓存及正整数轮数")
     if args.benchmark and digest(args.benchmark) not in BENCHMARK_HASHES:
@@ -715,7 +726,7 @@ def _train(stack):
         n, z, tags, cards = data["n"], data["z"], data["tags"], data["cards"].tolist()
     train, dev, test = split(n)
     if args.fresh_holdout is not None:
-        if not 0 <= args.fresh_holdout < 2**32 or not args.dev_only or args.refine_from or args.benchmark or args.rotate_sides:
+        if not 0 <= args.fresh_holdout < 2**32 or not args.pause_before_arena or args.refine_from or args.benchmark or args.rotate_sides:
             parser.error("独立保留集只用于从零训练、仅验证模式，不能加载旧权重或旋转交换")
         train, dev, test = scratch_partition(z, n, (train, dev, test), args.fresh_holdout)
     if not math.isfinite(args.non_ranked_weight) or args.non_ranked_weight <= 0:
@@ -751,14 +762,18 @@ def _train(stack):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("训练输出目录已有任务运行")
-    if args.resume_games:
-        if not (out / "arena-progress.pt").is_file() or any((out / name).exists() for name in
-                ("PAUSE", "metrics.jsonl", "selection.json", "best.pt", "test.json")):
-            parser.error("无可恢复的博弈断点、仍有 PAUSE 标记或已进入选轮阶段")
-    elif out.exists():
+    if out.exists():
         parser.error("训练输出目录已存在")
     parent_sha = state = None
-    if args.refine_from:
+    if args.native_plays and (not args.hog26_only or args.epochs != 1):
+        parser.error("原生局势补训仅支持单轮速猪后训练")
+    if args.arena_snapshot:
+        if not args.hog26_only or not args.frozen_hog:
+            parser.error("历史强化快照需要作为专精的冻结对手")
+        frozen_state, frozen_sha = adaptation.snapshot(args.frozen_hog, cards, tags, split(n), *args.arena_snapshot)
+        if args.refine_from.resolve() == args.frozen_hog.resolve():
+            state, parent_sha = frozen_state, frozen_sha
+    if args.refine_from and state is None:
         parent = args.refine_from
         verify_partitions(parent, tags, (train, dev, test))
         state, parent_sha = load_checkpoint(parent, cards)
@@ -766,44 +781,24 @@ def _train(stack):
             parser.error("续训不能删除父模型已有的落点记忆")
         if args.post_train or "rl_recipe" in state or "reinforcement" in state["metrics"]:
             verify_selection(parent)
-        if "hog26_tactics" in state:
-            args.hog26_tactics = True
-        if "ladder" in state:
-            args.hog26_ladder = True
-    from . import neural
-    inherited = state is not None and state.get("hog26_tactics", {}).get("recipe") == neural.RECIPE
-    if args.champion_wins and not args.champion_replays:
-        parser.error("原生胜局辅助需要同时训练终极冠军回放")
-    if args.champion_replays and (not inherited or args.epochs != 1 or not args.frozen_hog):
-        parser.error("终极冠军补训需要已测的纯神经父模型及单轮冻结对手")
-    if args.pace_search:
-        parser.error("人为时机扰动已从新训练移除")
-    if args.frozen_hog:
-        if not args.hog26_only or not args.hog26_ladder:
-            parser.error("纯神经专精需要速猪后训练和冻结对照")
-    elif args.hog26_only or args.hog26_tactics or args.hog26_ladder or args.clean_hog or args.neural_warm:
-        parser.error("速猪新训练只支持纯神经配方；请用已验收父模型及 --frozen-hog")
-    elif state is not None and any(k in state for k in ("hog26_prior", "hog26_prior_applied")):
-        parser.error("旧人工校准权重不能作为普通续训的父模型")
-    if args.hog26_tactics and (not args.hog26_only or args.arena != "fl16-offline" or args.ema_decay):
-        parser.error("局势策略需要 --hog26-only --arena fl16-offline，EMA 尚不包含局势头")
+        neural.require_learned(state)
+    if bool(args.frozen_hog) != args.hog26_only:
+        parser.error("纯神经专精需要同时指定 --hog26-only 和 --frozen-hog")
+    if state and "hog26_tactics" in state and not args.hog26_only:
+        parser.error("不能在普通续训中丢弃局势网络")
+    if args.champion_replays and (args.epochs != 1 or not args.frozen_hog):
+        parser.error("终极冠军补训需要单轮纯神经专精")
     training_core.ops()
-    if not args.pause_before_arena:
-        if args.arena == "fl16-offline" and not args.resume_games:
-            arena_runtime.space_check(out.parent, 2 * args.epochs * volume.ARENA_GAMES)
-        arena, runtime = rl.environment(out.parent / (out.name + ".arena"), stack=stack,
-                                        offline=args.arena == "fl16-offline")
-        if args.arena == "fl16-offline":
-            round_games.preflight(arena)
     rewards = rl.outcomes(args.rl_replays, tags, train, "cuda")
-    ppo_rng = np.random.default_rng(args.seed + 2**33)
-    duel_rng = np.random.default_rng(args.seed + 2**34)
-    decks = duel.pool(cards)
-    ranking = args.duel_ranking or args.data.with_name("duel-ranking.json")
-    if args.frozen_hog:
+    if args.arena_snapshot:
+        fixed = duel.Entrant(Policy.from_weights(frozen_state["weights"]).cuda().eval().requires_grad_(False),
+                             rl.restore(frozen_state).cuda().eval().requires_grad_(False),
+                             dict(role="baseline", sha256=frozen_sha, path=str(args.frozen_hog.resolve())))
+        players = {"general": fixed}
+    elif args.frozen_hog:
         players = {"general": neural.frozen(args.frozen_hog, cards, tags, split(n), "cuda")}
     else:
-        players = duel.load_players(ranking, args.data.parent, cards, tags, split(n), "cuda")
+        players = {}
     mode_weights = None
     if args.mode_metadata:
         modes_by_match = load_modes(args.mode_metadata, tags)
@@ -843,16 +838,9 @@ def _train(stack):
     new_rotation = args.rotation_context and model.rotation is None
     if new_rotation:
         model.rotation = RotationContext()
-    if args.resume_games:
-        verify_partitions(out, tags, (train, dev, test))
-        if json.loads((out / "arena-runtime.json").read_text()) != arena.training_identity:
-            raise ValueError("恢复时训练环境发生变化")
-    else:
-        out.mkdir(parents=True, exist_ok=False)
-        if not args.pause_before_arena:
-            (out / "arena-runtime.json").write_text(json.dumps(arena.training_identity, indent=2))
-        for name, indices in zip(("train", "dev", "test"), (train, dev, test)):
-            np.savetxt(out / (name + ".txt"), tags[indices], fmt="%s")
+    out.mkdir(parents=True, exist_ok=False)
+    for name, indices in zip(("train", "dev", "test"), (train, dev, test)):
+        np.savetxt(out / (name + ".txt"), tags[indices], fmt="%s")
     tables = [pack(z, n, mode, "cuda") for mode in (False, True)]
     new_confidence = model.confidence is None
     if new_confidence:
@@ -879,51 +867,27 @@ def _train(stack):
                    "scratch_temporal": state is None})
     heads = rl.restore(state).cuda()
     if args.frozen_hog:
-        config = neural.initialize(model, heads, state, parent_sha, args.clean_hog, args.neural_warm)
+        opponent_sha = players["general"].info["sha256"]
+        config = neural.initialize(heads, state, parent_sha, opponent_sha)
         if args.champion_replays:
             from . import champion
-            if "champion" not in config:
-                if not config.get("sequence") or not config.get("towers"):
-                    parser.error("需要具备公开序列和六塔分支的神经速猪")
-                heads.tactics.enable_champion()
-                with torch.no_grad():
-                    heads.gate.weight.zero_()
-                    heads.gate.bias.zero_()
             config = dict(config, champion=champion.RECIPE)
-            if args.champion_wins:
-                if digest(args.champion_wins) != champion.WINS["sha256"]:
-                    parser.error("原生训练胜局摘要不符")
-                config["native_wins"] = champion.WINS
-        strategy = dict(hog26_tactics=config, ladder=ladder.MIRROR, general_sha256=neural.BASELINE)
+        strategy = dict(hog26_tactics=config, ladder=ladder.MIRROR, general_sha256=opponent_sha)
     else:
         strategy = {}
-    duel_recipe = rl.RECIPE if args.hog26_ladder else duel.RECIPE
+    duel_recipe = rl.RECIPE if args.hog26_only else duel.RECIPE
     critic = rl.offline_critic(state).cuda()
     value_lr = volume.REPLAY_RECIPE["critic_resume_lr" if state and "offline_critic" in state else "critic_lr"]
     groups.append({"params": critic.parameters(), "head_peak": value_lr})
     params = list(model.parameters()) + list(opponent.parameters()) + list(critic.parameters())
-    ppo_groups = [{"params": model.parameters(), "lr": rl.RECIPE["actor_lr"]},
-                  {"params": [*heads.value.parameters(), *heads.gate.parameters()], "lr": rl.RECIPE["critic_lr"]}]
-    if args.hog26_tactics:
-        ppo_groups.append({"params": heads.tactics.parameters(), "lr": strategy["hog26_tactics"]["recipe"]["lr"]})
-    ppo_opt = torch.optim.AdamW(ppo_groups, weight_decay=0.)
-    duel_opt = (torch.optim.AdamW(model.parameters(), lr=duel.RECIPE["lr"], weight_decay=0.)
-                if args.fresh_holdout is None and not args.hog26_ladder else None)
     opt = torch.optim.AdamW(groups, lr=peak, betas=(0.9, 0.95), weight_decay=0.05, fused=True)
-    ema_model = deepcopy(model).requires_grad_(False) if args.ema_decay else None
-    ema_opponent = deepcopy(opponent).requires_grad_(False) if args.ema_decay else None
-    ema_initialized = False
     spell_table = spells.spell_mask(cards, "cuda")
     if args.hog26_only:
         hog_train = volume.specialist_pool(hog_train, training_sides, tables[1], opponent, spell_table)
     hog_target = len(hog_train)
     if not hog_target:
         raise ValueError("速猪训练分区没有符合条件的胜局")
-    if args.resume_games:
-        if not np.array_equal(np.loadtxt(out / "hog26_train.txt", dtype=str, ndmin=1), tags[hog_train]):
-            raise ValueError("速猪专精分区已变化")
-    else:
-        np.savetxt(out / "hog26_train.txt", tags[hog_train], fmt="%s")
+    np.savetxt(out / "hog26_train.txt", tags[hog_train], fmt="%s")
     parent_params = None
     joint_counts = None
     if teacher is not None:
@@ -933,7 +897,6 @@ def _train(stack):
         parent_dev = evaluate_scenarios(teacher, tables, dev, n, opponent=None, spell_table=None,
                                         scenarios=MOBILE_SCENARIOS, joint_counts=parent_counts)
         mobile_joint(parent_dev)
-    best_key = (math.inf, math.inf)
     for epoch in range(1, args.epochs + 1):
         model.train()
         opponent.train()
@@ -941,7 +904,6 @@ def _train(stack):
         rl_stats = torch.zeros(3, dtype=torch.float64, device="cuda")
         training_stats = torch.zeros((2, 3), dtype=torch.float64, device="cuda")
         forecast_counts = torch.zeros(len(HORIZONS), dtype=torch.long, device="cuda")
-        start = time.monotonic()
         plan = [] if args.hog26_only else volume.training_batches(train, n, rng)
         mobile_last = args.mobile_fraction if args.mobile_fraction_end is None else args.mobile_fraction_end
         fraction = mobile_schedule(args.mobile_fraction, mobile_last, (epoch - 1)/max(1, args.epochs - 1))
@@ -955,7 +917,7 @@ def _train(stack):
         extra_games = sum(len(ids) for ids, _ in extra)
         usage = volume.coverage(train, plan, extra, post, selections)
         distinct = volume.distinct_games(usage, round_target)
-        coverage = volume.coverage_record(out, epoch, usage, resume=args.resume_games)
+        coverage = volume.coverage_record(out, epoch, usage, resume=False)
         steps = volume.optimizer_steps(plan, extra, post, modes)
         views = plan + extra + post
         task_games = torch.zeros(len(volume.TASKS), device="cuda", dtype=torch.long)
@@ -968,34 +930,12 @@ def _train(stack):
         recipe = dict(lr_schedule=quality.SCHEDULE, placement_memory=model.placement is not None, **strategy)
         if args.post_train:
             recipe["post_train"] = quality.POST
-        if checkpointed:
-            boundary_key = boundary.identity(args, out, parent_sha, players, cards, round_target)
-            boundary_key.update(**recipe, hog26_games=hog_target, data_sha256=DATA_SHA, hog_recipe=hog_recipe, rl_recipe=rl.RECIPE,
-                                duel_recipe=duel_recipe, opponent_recipe=RECIPE, spell_recipe=spells.RECIPE,
-                                replay_recipe=volume.REPLAY_RECIPE, task_unique_games=distinct, task_coverage=coverage)
-            boundary_key = json.loads(json.dumps(boundary_key))
-        if args.champion_replays and args.resume_before_arena is not None:
-            import shutil
-            if digest(args.champion_replays) != champion.RECIPE["sha256"]:
-                raise ValueError("终极冠军训练数据已变化")
-            if not args.resume_games:
-                for name in ("champion_train.txt", "champion.json"):
-                    shutil.copyfile(args.resume_before_arena / name, out / name)
-            boundary_key["champion_training"] = champion.evidence(out)
-        if args.resume_before_arena is not None:
-            saved, counts = boundary.load(args.resume_before_arena, boundary_key, model, opponent, heads,
-                                          offline_critic=critic)
-            for key, value in (("spell", spell_totals), ("rl", rl_stats), ("opponent", training_stats),
-                               ("forecast", forecast_counts), ("mask", mask_totals), ("post", post_stats),
-                               ("tasks", task_games)):
-                value.copy_(saved[key])
-            if args.post_train:
-                anchor_stats.copy_(saved["anchor"])
-            general_games, post_games = counts["general_games"], counts["games"]
-            mobile_games, mobile_events, total_events = counts["mobile_games"], counts["mobile_events"], counts["events"]
-            if counts != boundary.plan_counts(plan, post, modes, n, hog_target, post_stats, task_games, extra):
-                raise ValueError("断点批次、任务或事件数不符")
-        replay_plan = [] if args.resume_before_arena is not None else steps
+        boundary_key = boundary.identity(args, out, parent_sha, players, cards, round_target)
+        boundary_key.update(**recipe, hog26_games=hog_target, data_sha256=DATA_SHA, hog_recipe=hog_recipe, rl_recipe=rl.RECIPE,
+                            duel_recipe=duel_recipe, opponent_recipe=RECIPE, spell_recipe=spells.RECIPE,
+                            replay_recipe=volume.REPLAY_RECIPE, task_unique_games=distinct, task_coverage=coverage)
+        boundary_key = json.loads(json.dumps(boundary_key))
+        replay_plan = steps
         # 仅保留参数引用，优化器原位更新后下一批直接读取新值。
         policy_params = dict(model.named_parameters())
         opponent_params = dict(opponent.named_parameters())
@@ -1084,201 +1024,52 @@ def _train(stack):
             task_games += selected.sum(0)
             if (k + 1) % 100 == 0 or k + 1 == len(replay_plan):
                 print(f"回放 {k+1}/{len(replay_plan)} 批，全卡组 {general_games} 局，专精 {post_games} 局次", flush=True)
-            if ema_model is not None and (step % 20 == 0 or k in (before_post - 1, len(replay_plan) - 1)):
-                decay = args.ema_decay if ema_initialized else 0.0
-                update_ema(ema_model, model, decay)
-                update_ema(ema_opponent, opponent, decay)
-                ema_initialized = True
         task_counts = dict(zip(volume.TASKS, task_games.tolist(), strict=True))
         if (post_games != hog_target or general_games != (0 if args.hog26_only else round_target)
                 or task_counts != dict.fromkeys(volume.TASKS, round_target) or mask_totals[2].item() != round_target):
             raise ValueError("回放训练实际有效局次不达标")
-        if args.champion_replays and args.resume_before_arena is None:
-            champion.fit(args.champion_replays, cards, model, heads, out, args.seed)
-            if args.champion_wins:
-                champion.fit_wins(args.champion_wins, parent_sha, state, model, heads, args.seed)
         if args.champion_replays:
+            champion.fit(args.champion_replays, cards, model, heads, out, args.seed)
             recipe["champion_training"] = boundary_key["champion_training"] = champion.evidence(out)
+        if args.native_plays:
+            report = adaptation.fit(args.native_plays, cards, model, heads, args.seed)
+            recipe["native_adaptation"] = boundary_key["native_adaptation"] = report
         post_info = {}
         if args.post_train:
             post_info["post_training"] = dict(parent_sha256=parent_sha, anchor=quality.anchor_report(anchor_stats),
                                                parent_dev=parent_dev)
-        if checkpointed and not args.resume_games:
-            stats = dict(spell=spell_totals, rl=rl_stats, opponent=training_stats, forecast=forecast_counts, mask=mask_totals,
-                         post=post_stats, tasks=task_games)
-            if args.post_train:
-                stats["anchor"] = anchor_stats
-            if not all(torch.isfinite(v).all() for v in stats.values()):
-                raise ValueError("离线统计异常")
-            counts = boundary.plan_counts(plan, post, modes, n, hog_target, post_stats, task_games, extra)
-            if (general_games, post_games, total_events, mobile_games, mobile_events) != tuple(
-                    counts[k] for k in ("general_games", "games", "events", "mobile_games", "mobile_events")):
-                raise ValueError("实训批次和计划不符")
-            dev_metrics = evaluate_scenarios(model, tables, dev, n, spell_table=spell_table,
-                                             opponent=opponent, scenarios=MOBILE_SCENARIOS, joint_counts=joint_counts)
-            pending = dict(**post_info, epoch=epoch, complete=False, dev=dev_metrics,
-                           train_opponent=opponent_report(training_stats, forecast_counts=forecast_counts),
-                           hog26=evaluate_hog26(model, tables, dev, n, sides),
-                           train_recipe=dict(**recipe, hog26_only=args.hog26_only,
-                                             mask_version=MASK_VERSION, masked_games=args.masked_games,
-                                             replay=volume.REPLAY_RECIPE, scenarios=MOBILE_SCENARIOS),
-                           task_unique_games=distinct, task_coverage=coverage,
-                           train_history_mix=counts, train_spells=spells.training_report(spell_totals),
-                           train_mask=dict(zip(("eligible", "hidden", "games"), mask_totals.tolist(), strict=True),
-                                           validation_rate=MASK_VALIDATION_RATE))
-            if args.post_train:
-                quality.evidence(out, pending, parent_counts, joint_counts, MOBILE_SCENARIOS)
-                quality.verify(out, pending, boundary_key, MOBILE_SCENARIOS)
-            validate_mask_record(pending)
-            validate_opponent_record(pending)
-            volume.verify_coverage(out, pending, round_target, specialist=args.hog26_only)
-            spells.validate_record(pending)
-            (out / "pending-dev.json").write_text(json.dumps(pending, allow_nan=False, indent=2))
-            boundary.save(out, boundary_key, model, opponent, heads, stats, counts, offline_critic=critic)
-        if args.pause_before_arena:
-            print("已保存未完成轮次的离线断点，仍需 PPO、双模型对战和最终验证。")
-            return
-        recovery = None
-        if checkpointed:
-            from .progress import Progress
-
-            modules = dict(model=model, heads=heads, ppo=ppo_opt)
-            if duel_opt is not None:
-                modules["duel"] = duel_opt
-            key = dict(offline=args.arena == "fl16-offline", runtime=runtime,
-                       pending=boundary.fingerprint(out / "pending-arena.pt"), identity=boundary_key)
-            recovery = Progress(out, key, modules, resume=args.resume_games)
-        if args.arena == "fl16-offline":
-            arena.check_reference()
-            arena_start = time.monotonic()
-            parallel = round_games.parallel_arena(out, arena, runtime, cards)
-        else:
-            parallel = None
-        if args.hog26_ladder:
-            options = dict(stats=rl_stats, progress=recovery, arena=parallel, runtime=runtime,
-                           config=strategy["hog26_tactics"], seed=args.seed)
-            reinforcement = ladder.play(out, epoch, model, heads, ppo_opt, cards, ppo_rng, **options)
-        else:
-            reinforcement = round_games.ppo(out, epoch, volume.ARENA_GAMES, arena, runtime, model, heads,
-                                             ppo_opt, cards, ppo_rng, rl_stats, progress=recovery, parallel=parallel,
-                                             config=strategy.get("hog26_tactics"))
-        if args.arena == "fl16-offline":
-            arena.check_reference()
-        if args.hog26_ladder:
-            duels = ladder.play(out, epoch, model, heads, ppo_opt, cards, duel_rng, opponent=players["general"], **options)
-        else:
-            duels = round_games.cross(out, epoch, volume.ARENA_GAMES, arena, runtime, players, decks,
-                                      duel_rng, cards, model, duel_opt, progress=recovery, parallel=parallel)
-        if args.arena == "fl16-offline":
-            arena.check_reference()
-            arena_elapsed = time.monotonic() - arena_start
-        if ema_model is not None:
-            update_ema(ema_model, model, args.ema_decay)
-        eval_model = ema_model if ema_model is not None else model
-        eval_opponent = ema_opponent if ema_opponent is not None else opponent
-        metrics = evaluate_scenarios(
-            eval_model, tables, dev, n, spell_table=spell_table, opponent=eval_opponent,
-            scenarios=MOBILE_SCENARIOS, joint_counts=joint_counts,
-        )
-        score = metrics["mobile"]["card_nll"] + metrics["mobile"]["cell_nll"]
-        if not math.isfinite(score):
-            raise ValueError("验证损失异常")
-        record = {"epoch": epoch, "dev": metrics, "score": score, "seconds": round(time.monotonic() - start, 2)}
-        record["reinforcement"] = reinforcement
-        record["duels"] = duels
-        if parallel is not None:
-            record["arena_timing"] = dict(seconds=arena_elapsed, resumed=args.resume_games,
-                                          batches=parallel.timings)
-        record["task_games"] = task_counts
-        record["task_unique_games"] = distinct
-        record["task_coverage"] = coverage
-        hog_dev = evaluate_hog26(eval_model, tables, dev, n, sides)
-        total_loss, plays = post_stats.tolist()
-        record["hog26"] = dict(recipe=hog_recipe, games=post_games, unique_games=len(hog_train), steps=len(post),
-                               lr=post_lr, plays=int(plays), loss=total_loss / len(post),
-                               dev_games=hog_dev["games"], dev=hog_dev["metrics"],
-                               mobile_joint=hog_dev["mobile_joint"])
-        hog26.validate(record, mobile_joint)
-        record["train_spells"] = spells.training_report(spell_totals)
-        record["train_history_mix"] = {
-            "target_mobile_batch_fraction": fraction,
-            "mobile_batches": sum(s.mobile or s.paired is not None for s in steps),
-            "general_mobile_batches": int(modes.sum()),
-            "auxiliary_batches": sum(s.auxiliary or s.paired is not None for s in steps),
-            "batches": len(steps), "auxiliary_games": extra_games,
-            "mobile_games": mobile_games,
-            "games": general_games + post_games, "general_games": general_games,
-            "mobile_raw_events": mobile_events,
-            "raw_events": total_events,
-        }
-        record["train_recipe"] = {
-            **recipe,
-            "replay": volume.REPLAY_RECIPE,
-            **({"parallel_arena": round_games.PARALLEL} if parallel else {}),
-            "round_games": round_target, "hog26_games": hog_target, "arena_games": volume.ARENA_GAMES, "arena": args.arena,
-            "hog26_only": args.hog26_only, "peak_lr": peak, "non_ranked_weight": args.non_ranked_weight,
-            "seed": args.seed, "discovery_weight": args.discovery_weight, "tail_strength": args.tail_strength,
-            "spatial_weight": args.spatial_weight, "actor_weight": args.actor_weight,
-            "mobile_fraction_start": args.mobile_fraction, "mobile_fraction_end": mobile_last,
-            "mask_version": MASK_VERSION, "masked_games": .75 if args.mobile_robust else args.masked_games,
-            "scenarios": MOBILE_SCENARIOS,
-            "mask_sampling": "balanced" if args.mobile_robust else "decay",
-            "ema_decay": args.ema_decay, "fresh_holdout": args.fresh_holdout,
-        }
-        record["mobile_joint"] = mobile_joint(metrics)
-        eligible, hidden_cells, affected = mask_totals.tolist()
-        record["train_mask"] = dict(eligible=eligible, hidden=hidden_cells, games=affected,
-                                    validation_rate=MASK_VALIDATION_RATE)
-        round_games.validate(out, record, decks, round_target, cards=cards)
-        validate_mask_record(record)
-        spells.validate_record(record)
-        record["train_opponent"] = opponent_report(training_stats, forecast_counts=forecast_counts)
-        validate_opponent_record(record)
+        stats = dict(spell=spell_totals, rl=rl_stats, opponent=training_stats, forecast=forecast_counts, mask=mask_totals,
+                     post=post_stats, tasks=task_games)
         if args.post_train:
-            record.update(post_info)
-            quality.evidence(out, record, parent_counts, joint_counts, MOBILE_SCENARIOS)
-            quality.verify(out, record, dict(**recipe, parent_sha256=parent_sha), MOBILE_SCENARIOS)
-        print(json.dumps(record), flush=True)
-        with (out / "metrics.jsonl").open("a") as f:
-            print(json.dumps(record), file=f)
-        key = selection_key(record)
-        if key < best_key:
-            best_mobile_joint = record["mobile_joint"]
-            best_key = key
-            best = score
-            torch.save(
-                {
-                    **recipe,
-                    "mask_version": MASK_VERSION,
-                    "replay_recipe": volume.REPLAY_RECIPE,
-                    "spell_recipe": spells.RECIPE,
-                    "hog26_recipe": hog_recipe,
-                    "rl_recipe": rl.RECIPE,
-                    "duel_recipe": duel_recipe,
-                    **({"parallel_arena": round_games.PARALLEL} if parallel else {}),
-                    "round_games": round_target, "hog26_games": hog_target,
-                    "arena_games": volume.ARENA_GAMES,
-                    "rl_heads": heads.state_dict(),
-                    "offline_critic": critic.state_dict(),
-                    "weights": eval_model.state_dict(),
-                    "opponent": eval_opponent.state_dict(),
-                    "opponent_recipe": RECIPE,
-                    "cards": cards,
-                    "metrics": record,
-                    "data_sha256": DATA_SHA,
-                    "epochs": args.epochs,
-                    "parent_sha256": parent_sha,
-                    "rotate_sides": rotate_sides,
-                },
-                out / "tmp.pt",
-            )
-            (out / "tmp.pt").replace(out / "best.pt")
-    selection = {"sha256": digest(out / "best.pt"), "score": best, "epochs": args.epochs}
-    selection["mobile_joint"] = best_mobile_joint
-    (out / "selection.json").write_text(json.dumps(selection, indent=2))
-    if not args.dev_only:
-        verify_selection(out)
-        compare(out, args.benchmark, cards, tables, test, n, sides=sides)
+            stats["anchor"] = anchor_stats
+        if not all(torch.isfinite(v).all() for v in stats.values()):
+            raise ValueError("离线统计异常")
+        counts = boundary.plan_counts(plan, post, modes, n, hog_target, post_stats, task_games, extra)
+        if (general_games, post_games, total_events, mobile_games, mobile_events) != tuple(
+                counts[k] for k in ("general_games", "games", "events", "mobile_games", "mobile_events")):
+            raise ValueError("实训批次和计划不符")
+        dev_metrics = evaluate_scenarios(model, tables, dev, n, spell_table=spell_table,
+                                         opponent=opponent, scenarios=MOBILE_SCENARIOS, joint_counts=joint_counts)
+        pending = dict(**post_info, epoch=epoch, complete=False, dev=dev_metrics,
+                       train_opponent=opponent_report(training_stats, forecast_counts=forecast_counts),
+                       hog26=evaluate_hog26(model, tables, dev, n, sides),
+                       train_recipe=dict(**recipe, hog26_only=args.hog26_only,
+                                         mask_version=MASK_VERSION, masked_games=args.masked_games,
+                                         replay=volume.REPLAY_RECIPE, scenarios=MOBILE_SCENARIOS),
+                       task_unique_games=distinct, task_coverage=coverage,
+                       train_history_mix=counts, train_spells=spells.training_report(spell_totals),
+                       train_mask=dict(zip(("eligible", "hidden", "games"), mask_totals.tolist(), strict=True),
+                                       validation_rate=MASK_VALIDATION_RATE))
+        if args.post_train:
+            quality.evidence(out, pending, parent_counts, joint_counts, MOBILE_SCENARIOS)
+            quality.verify(out, pending, boundary_key, MOBILE_SCENARIOS)
+        validate_mask_record(pending)
+        validate_opponent_record(pending)
+        volume.verify_coverage(out, pending, round_target, specialist=args.hog26_only)
+        spells.validate_record(pending)
+        (out / "pending-dev.json").write_text(json.dumps(pending, allow_nan=False, indent=2))
+        boundary.save(out, boundary_key, model, opponent, heads, stats, counts, offline_critic=critic)
+        print("已保存未完成轮次的离线回放断点，未计入原生奖励对局。")
 
 
 def paired_intervals(best, baseline, repeats=2000, *, names=("card", "cell", "joint")):

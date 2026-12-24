@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from typing import Callable
 
-import torch
-
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
 from ...native_types import (
-    DEFAULT_HOST,
-    DEFAULT_PORT,
     NATIVE_RENDER_SPEEDS,
     RunnerError,
 )
@@ -45,15 +40,13 @@ def run_offline_match(
     match: MatchConfig,
     *,
     actor_owner: int,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    native,
     device: str = "cpu",
     sample: bool = True,
     speed: float = 1.0,
     artifact_dir: Path,
     should_stop: Callable[[], bool] = lambda: False,
     on_ready: Callable[[dict], None] = lambda _info: None,
-    native=None,
 ) -> dict:
     if actor_owner not in (0, 1) or speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("model owner must be 0 or 1 and speed must be a supported native render speed")
@@ -159,43 +152,3 @@ def run_offline_match(
             pass
         finally:
             native.close_transport()
-
-
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--match-config", type=Path, required=True)
-    parser.add_argument("--actor-owner", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--speed", type=float, default=1.0)
-    parser.add_argument("--deterministic", action="store_true")
-    parser.add_argument("--artifact-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    config = json.loads(args.match_config.read_text(encoding="utf-8"))
-    for key in ("deck0", "deck1", "deck0_form_availability", "deck1_form_availability"):
-        config[key] = tuple(config[key])
-
-    def ready(identity):
-        (args.artifact_dir / "ready.json").write_text(json.dumps(identity), encoding="utf-8")
-
-    result = run_offline_match(
-        args.checkpoint,
-        MatchConfig(**{f.name: config[f.name] for f in fields(MatchConfig) if f.init and f.name in config}),
-        actor_owner=args.actor_owner,
-        host=args.host,
-        port=args.port,
-        device=args.device,
-        sample=not args.deterministic,
-        speed=args.speed,
-        artifact_dir=args.artifact_dir,
-        should_stop=lambda: (args.artifact_dir / "stop").exists(),
-        on_ready=ready,
-    )
-    print(json.dumps(result), flush=True)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -11,21 +11,12 @@ SCAN = Path(__file__).resolve().parents[3] / "artifacts/K/scan"
 SCAN_SHA = "820ded620cdd4d34d0cccd0049c351498220c007b7af4e23aae7cb9e6e3cd881"
 DECK = ("hog-rider", "ice-golem", "ice-spirit", "skeletons", "musketeer", "cannon", "fireball", "the-log")
 
-# 仅用于核验历史训练记录；新训练不会用它写入参数。
-PRIOR = {
-    "version": 1, "reserve": 4.15, "slope": 8,
-    "cards": {
-        # 选牌偏置、横格、纵格、落点增益
-        "hog-rider": [9, 1, 17, 12],
-        "ice-golem": [-4, 3, 17, 12],
-        "ice-spirit": [3, 3, 17, 10],
-        "skeletons": [1, 3, 18, 10],
-        "musketeer": [6, 7, 24, 14],
-        "cannon": [5, 9, 20, 14],
-        "fireball": [-6, 3, 7, 11],
-        "the-log": [-3, 3, 17, 8],
-    },
-}
+LEGACY_PRIOR_SHA256 = "1cb7118ccb7111cf6a52bafe4435c7c0c5ac50532f3eec47e8447d715b7da24d"
+
+
+def historical_prior(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest() == LEGACY_PRIOR_SHA256
 
 
 def verify_strategy(state, recipe):
@@ -33,7 +24,7 @@ def verify_strategy(state, recipe):
     if not any(k in item for item in (state, recipe) for k in ("hog26_prior", "hog26_prior_applied")):
         return
     applied = state.get("hog26_prior_applied")
-    if (state.get("hog26_prior") != PRIOR or recipe.get("hog26_prior") != PRIOR
+    if (not historical_prior(state.get("hog26_prior")) or not historical_prior(recipe.get("hog26_prior"))
             or type(applied) is not bool or recipe.get("hog26_prior_applied") is not applied
             or (applied and recipe.get("hog26_only") is not True)):
         raise ValueError("速猪初始化配方与训练记录不符")

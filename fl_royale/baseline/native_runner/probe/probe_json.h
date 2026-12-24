@@ -1,11 +1,13 @@
 #pragma once
 
+#include <charconv>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string_view>
 #include <type_traits>
 
 // A bounded writer for the control protocol. Failed writes are sticky, so a
@@ -24,6 +26,11 @@ public:
 
   bool good() const { return good_; }
   explicit operator bool() const { return good(); }
+
+  // 固定 JSON 片段与十进制整数直接写到目标缓冲区。动态字符串仍走 string() 转义。
+  template <typename... Parts> bool append_parts(const Parts &...parts) {
+    return (append_part(parts) && ...);
+  }
 
   bool append(const char *format, ...) {
     if (!good_ || !buffer_ || !offset_ || !format || *offset_ >= capacity_) {
@@ -104,6 +111,24 @@ public:
   }
 
 private:
+  template <std::size_t N> bool append_part(const char (&literal)[N]) {
+    return bytes(literal, N - 1);
+  }
+  bool append_part(std::string_view fragment) { return bytes(fragment.data(), fragment.size()); }
+  template <typename T> bool append_part(T value) {
+    static_assert(std::is_integral_v<T> && !std::is_same_v<T, bool>);
+    if (!good_ || !buffer_ || !offset_ || *offset_ >= capacity_) return good_ = false;
+    char *start = buffer_ + *offset_;
+    auto result = std::to_chars(start, buffer_ + capacity_ - 1, value);
+    if (result.ec != std::errc()) {
+      *start = '\0';
+      return good_ = false;
+    }
+    *result.ptr = '\0';
+    *offset_ = static_cast<std::size_t>(result.ptr - buffer_);
+    return true;
+  }
+
   bool bytes(const char *value, std::size_t size) {
     if (!good_ || !buffer_ || !offset_ || *offset_ >= capacity_ || size >= capacity_ - *offset_)
       return good_ = false;

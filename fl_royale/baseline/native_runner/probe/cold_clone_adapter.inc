@@ -11,7 +11,7 @@ std::int64_t deadline_ns = 0;
 bool isolated() {
   if (!resources_verified || syscall(__NR_gettid) != owner_tid ||
       process_monotonic_now_ns() >= deadline_ns || g_native_worker_running ||
-      g_resident_mode_active || g_controlled_manager ||
+      g_controlled_manager ||
       g_native_render_manager.load(std::memory_order_acquire)) return false;
   void* singleton = g_replay_manager_getter ? g_replay_manager_getter() : nullptr;
   if (!process_range_is_readable(singleton, 0x50)) return false;

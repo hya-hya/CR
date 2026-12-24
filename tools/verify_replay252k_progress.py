@@ -18,9 +18,11 @@ from native_runner.training.v4.offline_backend_fl16 import _encode, _identity, _
 from tools.verify_ppo_fl16 import _frame, _orders, _read, loads, require
 
 
-def audit_game(out, game, backend, match, *, decision_ticks=5):
-    require(decision_ticks in (5, 10, 15, 20, 25, 30, 40) and game.get("decision_ticks", 5) == decision_ticks,
+def audit_game(out, game, backend, match, *, decision_ticks=1):
+    require(decision_ticks in (1, 5, 10, 15, 20, 25, 30, 40) and game.get("decision_ticks", 5) == decision_ticks,
             "原生决策间隔与训练配方不一致")
+    if decision_ticks == 1:
+        round_games.verify_cadence(game, round_games.PARALLEL)
     arena_runtime.verify_trace(out, game)
     evidence = game["native"]
     path = out.with_name(out.name + ".arena") / "traces" / evidence["trace"]
@@ -28,7 +30,12 @@ def audit_game(out, game, backend, match, *, decision_ticks=5):
     require(hashlib.sha256(data).hexdigest() == evidence["jsonl_sha256"], "原始内存记录摘要不符")
     source = io.BytesIO(data)
     header = _read(source, "configure")
-    ident = _identity(header["identity"], backend["client_sha256"], backend["probe_sha256"])
+    if backend.get("abi") == "x86_64":
+        from native_runner.training.replay252k.x86_arena import SERVICE
+        require(backend.get("service") == SERVICE, "x86 离线场地身份无效")
+        ident = header["identity"]  # 已固定的 x86 本机进程直接提供完整识别字段。
+    else:
+        ident = _identity(header["identity"], backend["client_sha256"], backend["probe_sha256"])
     require(_validated_identity(ident) == backend, "训练桥身份变更")
     expected = _match_payload(prepare_training_match(match))
     require(
@@ -138,7 +145,7 @@ def audit(out):
     stages = {}
     top = "ladder" in identity
     if top:
-        require(identity["ladder"] in (ladder.RECIPE, ladder.MIRROR) and target == volume.ARENA_GAMES, "天梯训练配方不符")
+        require(identity["ladder"] in (ladder.RECIPE, ladder.MIRROR, ladder.LEGACY_RECIPE, ladder.LEGACY_MIRROR, ladder.DECK_CROSS) and target in (volume.LEGACY_ARENA_GAMES, volume.ARENA_GAMES), "天梯训练配方不符")
     for mode in ("ppo", "duel"):
         name = mode + "-1.jsonl.gz"
         if name not in state["stages"]:
@@ -151,7 +158,7 @@ def audit(out):
         count = played = rejected = charged = 0
         if top:
             scheduled = iter(ladder.schedule(identity["cards"], seed, mode == "duel", 1,
-                                               mirror=identity["ladder"] == ladder.MIRROR))
+                                               target=target, mirror=ladder.mirror_stage(identity["ladder"], mode == "duel")))
         sha = hashlib.sha256()
         with (out / name).open("rb") as f:
             prefix = f.read(stage["length"])
@@ -168,7 +175,7 @@ def audit(out):
                     require(owner == game["hog_owner"] and tuple(game["deck"]) == deck, "换边卡组不符")
                     a, b = (deck, duel.HOG) if owner else (duel.HOG, deck)
                 match = MatchConfig(deck0=a, deck1=b, seed=number, location=15000000)
-                done, bad, drops = audit_game(out, game, runtime["backend"], match)
+                done, bad, drops = audit_game(out, game, runtime["backend"], match, decision_ticks=key.get("decision_ticks", 5))
                 played += done
                 rejected += bad
                 charged += drops

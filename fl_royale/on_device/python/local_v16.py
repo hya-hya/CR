@@ -2,7 +2,12 @@
 from dataclasses import replace
 from functools import lru_cache
 
-from local_cards import CARDS
+if __package__:
+    # 宿主与打包阶段使用同一份底包收藏生成器。
+    from fl_royale.tools.local_collection import collection
+    _, CARDS, _ = collection(True)
+else:
+    from local_cards import CARDS
 from native_runner.battle_env import BattleEnvV1, BattleEnvError
 from native_runner.contracts import AbilitySpecV1, CardSpecV1, EvolutionSpecV1, TargetSchemaV1, TargetKind
 from native_runner.training.v4.catalog import UNKNOWN_CARD_VOCAB_ID

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from native_runner.contracts import ActionMaskV1, EventV1, ObservationTier, ObservationV1, TerminalV1
-from native_runner.training.replay252k import duel, reinforcement as rl
+from native_runner.training.replay252k import batch_games, duel, reinforcement as rl, round_games
 from native_runner.training.replay252k.model import Policy
 
 CARDS = ["<技能>", *rl.DECK, "knight", "archers", "arrows", "goblins"]
@@ -43,16 +43,17 @@ class Arena:
         return self.state(), {}
 
     def step(self, commands, **kwargs):
-        self.tick += 5
+        assert all(cmd.next_decision_ticks == 1 for cmd in commands.values())
+        self.tick += 1
         events = []
         for owner, cmd in commands.items():
             x, y = cmd.target_grid
             if self.drift:
                 x = (x + 1) % 18
             events.append(EventV1(self.tick, "action_executed", owner=owner,
-                                  data={"requested_tick": self.tick - 5}, card_id=self.decks[owner][cmd.hand_slot],
+                                  data={"requested_tick": self.tick - 1}, card_id=self.decks[owner][cmd.hand_slot],
                                   position=(x * 1000 + 500, y * 1000 + 500)))
-        end = self.tick == 100
+        end = self.tick == 92
         terminal = TerminalV1(True, 0, (1., -1.), "test", self.tick) if end else None
         return (self.state(events, terminal), {0: float(end), 1: -float(end)},
                 {"__all__": end}, {"__all__": False}, {})
@@ -62,16 +63,26 @@ def entrant(role):
     heads = rl.Heads().requires_grad_(False)
     heads.gate.bias.fill_(30.)
     return duel.Entrant(Policy().requires_grad_(False), heads,
-                        dict(role=role, sha256=("a" if role == "general" else "b") * 64, joint=.1, loss=4.))
+                        dict(role=role, gate="trained", sha256=("a" if role == "general" else "b") * 64, joint=.1, loss=4.))
 
 
-def test_duel_updates_only_learner_and_checks_receipts(monkeypatch):
+def contract_cross(arena, players, matches):
+    """从契约环境核对真实回执。保留换边与落点审计。"""
+    vocab = {rl.resolve_native_card(k).card_id: i for i, k in enumerate(CARDS[1:], 2)}
+    games = []
+    for match, owner in matches:
+        roles = ("general", "hog") if owner else ("hog", "general")
+        pair = tuple((players[r].model, players[r].heads) for r in roles)
+        sides, game = rl.collect(arena, None, None, vocab, match, RUNTIME, players=pair)
+        games.append(dict(game, hog_owner=owner, deck=list((match.deck0, match.deck1)[1-owner]),
+                          plays=list(map(len, sides))))
+    return games
+
+
+def test_frozen_duel_checks_receipts(monkeypatch):
     torch.manual_seed(71)
     players = {role: entrant(role) for role in ("general", "hog")}
     arena = Arena()
-    learner = Policy()
-    opt = torch.optim.AdamW(learner.parameters(), lr=1e-6, weight_decay=0.)
-    before = learner.emb[0].weight.detach().clone()
     calls = []
     # C++ 前向直接使用参数，按实际传入算子的权重核对换边顺序。
     policy = rl.ops().policy
@@ -83,12 +94,14 @@ def test_duel_updates_only_learner_and_checks_receipts(monkeypatch):
         return policy(history, lengths, weights)
 
     monkeypatch.setattr(rl.ops(), "policy", track)
-    args = arena, RUNTIME, players, DECKS, 2, np.random.default_rng(17), CARDS, learner, opt
-    report = duel.run(*args)
+    matches = batch_games.cross_matches(round_games.fixtures(DECKS, 4, np.random.default_rng(17), 1))
+    games = contract_cross(arena, players, matches)
+    fit = dict(plays=16, steps=1, loss=1.)  # 旧报告字段，仅用于验证历史契约。
+    report = dict(recipe=duel.RECIPE, runtime=RUNTIME, games=games, transfer=fit,
+                  players={k: v.info for k, v in players.items()}, **duel.summary(games))
     duel.validate(report, RUNTIME, 2, DECKS)
     assert report["hog_wins"] == report["general_wins"] == 2
     assert report["transfer"]["plays"] == 16
-    assert not torch.equal(before, learner.emb[0].weight)
     assert all(p.grad is None for player in players.values() for p in player.heads.parameters())
     assert calls == ["hog", "general", "hog", "general", "general", "hog", "general", "hog"] * 2
     for first, second in zip(arena.matches[::2], arena.matches[1::2]):
@@ -103,7 +116,7 @@ def test_duel_updates_only_learner_and_checks_receipts(monkeypatch):
         duel.validate(dict(report, transfer=None), RUNTIME, 2, DECKS)
     arena.drift = True
     with pytest.raises(ValueError, match="落点"):
-        duel.run(*args)
+        contract_cross(arena, players, matches)
 
 
 def test_rank_by_role_and_validation_only():
@@ -115,4 +128,4 @@ def test_rank_by_role_and_validation_only():
     with pytest.raises(ValueError):
         duel.pick(rows[:1])
     with pytest.raises(ValueError):
-        duel.schedule(DECKS, 1, np.random.default_rng(1))
+        list(round_games.fixtures([], 4, np.random.default_rng(1), 1))

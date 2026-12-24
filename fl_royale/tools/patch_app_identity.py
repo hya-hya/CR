@@ -16,10 +16,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoded", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
-    parser.add_argument("--ppo", action="store_true", help="使用独立的离线训练包名")
     args = parser.parse_args()
-    package = "com.firstlight.ppo" if args.ppo else PACKAGE
-    label = "FL PPO" if args.ppo else APP_LABEL
+    package = PACKAGE
+    label = APP_LABEL
     decoded = args.decoded.resolve()
     decoded.relative_to((ROOT / "build").resolve())
     if not args.receipt:
@@ -41,7 +40,7 @@ def main():
     if count != 1:
         raise ValueError("Application icon anchor changed")
     # The independent offline app must not compete for the original deep link.
-    scheme = "firstlight-ppo" if args.ppo else "firstlight-offline"
+    scheme = "firstlight-offline"
     text = text.replace('android:scheme="nullsroyale"', f'android:scheme="{scheme}"')
     result = ET.fromstring(text)
     if (result.get("package") != package or OLD in text

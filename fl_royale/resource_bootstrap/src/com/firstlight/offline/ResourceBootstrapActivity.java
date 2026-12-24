@@ -32,6 +32,8 @@ public final class ResourceBootstrapActivity extends Activity {
                         + (System.currentTimeMillis() - started));
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
+                    // 原版引擎启动时读取本进程的默认语言，不修改系统语言。
+                    java.util.Locale.setDefault(java.util.Locale.US);
                     Intent game = new Intent();
                     game.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                     game.setClassName(getPackageName(), "com.supercell.clashroyale.GameApp");

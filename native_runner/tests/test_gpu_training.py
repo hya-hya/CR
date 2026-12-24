@@ -39,10 +39,6 @@ def test_offline_progress(tmp_path, capsys):
 
 
 def test_ppo_progress_resets_session_and_skips_incomplete_write(tmp_path, capsys):
-    assert gpu_training._output_arg(["python", "-m", "native_runner.crx_engine.re.ppo_selfplay",
-                                     "--out=abc"]) == "abc"
-    assert gpu_training._output_arg(["python", "/repo/native_runner/crx_engine/re/ppo_selfplay.py",
-                                     "--out", "abc"]) == "abc"
     path = tmp_path / "ppo_metrics.jsonl"
     rows = [dict(event="start", matches_per_update=8), dict(event="match_done", match=7),
             dict(event="start", update=4, matches_per_update=4), dict(event="match_error"),

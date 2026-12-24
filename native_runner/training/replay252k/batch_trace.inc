@@ -13,7 +13,9 @@ string expected_receipt(std::uint64_t gen, int tick, int o, int ds, const Card &
   write_parts(s, R"({"ok":true,"async":true,"executeTick":)", tick + 1, R"(,"queuedTick":)", tick,
               R"(,"cardId":)", card.id, R"(,"commandCardId":)", card.command, R"(,"cardParameter":)", card.parameter,
               R"(,"deckSlot":)", ds, R"(,"cost":)", card.parameter >> 28,
-              R"(,"formCode":0,"formName":"normal","generation":)", gen, R"(,"owner":)", o, "}");
+              R"(,"formCode":)", card.parameter & 15, R"(,"formName":")",
+              (card.parameter & 15) == 1 ? "evolved" : ((card.parameter & 15) == 2 ? "hero" : "normal"),
+              R"(","generation":)", gen, R"(,"owner":)", o, "}");
   return s;
 }
 
@@ -24,11 +26,9 @@ void emit_card(string &s, int ds, const Card &card, bool selection) {
                 R"(,"cost":)", card.parameter >> 28);
 }
 
-void emit_player(string &s, int o, const Player &p, int crowns) {
-  write_parts(s, R"({"owner":)", o, R"(,"accountId":)", p.low, R"(,"accountIdHigh":)", p.high,
-              R"(,"accountIdLow":)", p.low, R"(,"elixirRaw":)", p.elixir, R"(,"elixir":)", p.elixir / 10000, ".");
-  for (int base = 1000; base; base /= 10) s += char('0' + p.elixir / base % 10);
-  write_parts(s, R"(,"crownsRaw":)", crowns, R"(,"hand":[)");
+// 手牌、轮转和卡组常连续多帧相同。复用前逐字节核对全部序列化输入，
+// 圣水、皇冠、技能、账户和实体仍逐帧独立写出。
+void emit_deck(string &s, const Player &p) {
   bool comma = false;
   for (int slot = 0; slot < 4; ++slot) {
     int ds = p.hand[slot];
@@ -60,7 +60,41 @@ void emit_player(string &s, int o, const Player &p, int crowns) {
     emit_card(s, i, p.deck[i], true);
     write_parts(s, R"(,"levelIndex":)", p.deck[i].level, "}");
   }
-  s += R"(],"abilityRuntime":[]})";
+}
+
+struct DeckText {
+  Player previous{};
+  string text;
+};
+
+void emit_player(string &s, int o, const Player &p, int crowns, const Skill &a, DeckText &cache) {
+  write_parts(s, R"({"owner":)", o, R"(,"accountId":)", p.low, R"(,"accountIdHigh":)", p.high,
+              R"(,"accountIdLow":)", p.low, R"(,"elixirRaw":)", p.elixir, R"(,"elixir":)", p.elixir / 10000, ".");
+  for (int base = 1000; base; base /= 10) s += char('0' + p.elixir / base % 10);
+  write_parts(s, R"(,"crownsRaw":)", crowns, R"(,"hand":[)");
+  constexpr auto start = offsetof(Player, hand);
+  if (cache.text.empty() || std::memcmp(reinterpret_cast<const char *>(&cache.previous) + start,
+                                       reinterpret_cast<const char *>(&p) + start, sizeof(Player) - start)) {
+    cache.previous = p;
+    cache.text.clear();
+    emit_deck(cache.text, p);
+  }
+  s += cache.text;
+  s += R"(],"abilityRuntime":)";
+  if (a.slot < 0) s += "null";
+  else if (!a.slot) s += "[]";
+  else {
+    require(a.count >= 0 && a.count <= 4 && a.action == 1171272209 && a.character == 130283371,
+            "技能身份或成员列表不符");
+    write_parts(s, R"([{"controllerSlot":)", a.slot, R"(,"buttonState":)", a.state,
+                R"(,"actionDataName":"Musketeer_hero_Ability","actionDataGlobalId":)", a.action,
+                R"(,"selectedCharacterDataGlobalId":)", a.character, R"(,"remainingCooldownMs":)", a.remaining,
+                R"(,"configuredCooldownMs":)", a.cooldown, R"(,"remainingChargesRaw":)", a.charges,
+                R"(,"elixirCost":)", a.cost, R"(,"championObjectIds":[)");
+    for (int i = 0; i < a.count; ++i) { if (i) s += ','; append(s, a.members[i]); }
+    s += "]}]";
+  }
+  s += '}';
 }
 
 void emit_object(string &s, const Object &obj, int slot) {
@@ -80,8 +114,8 @@ void emit_object(string &s, const Object &obj, int slot) {
   s += '}';
 }
 
-string json_lines(const Game &game) {
-  string s;
+string json_lines(const Game &game, string s = {}) {
+  DeckText cache[2];
   s.reserve(game.packets.size() * 8);
   Reader reader{game.packets};
   std::size_t cursors[2]{};
@@ -97,10 +131,13 @@ string json_lines(const Game &game) {
       const auto &row = side.rows[index++];
       const auto receipt = reader.take(packet.bytes[o]);
       const auto &p = side.requests.at(row.request);
-      write_parts(s, R"({"type":"action","fields":[)", p.hand, ",", p.id, ",", p.x, ",", p.y,
+      if (p.hand == -1)
+        write_parts(s, R"({"type":"action","fields":[-1,0,0,0,1,-2,)", p.id, R"(],"receipt":)", receipt, "}\n");
+      else write_parts(s, R"({"type":"action","fields":[)", p.hand, ",", p.id, ",", p.x, ",", p.y,
                   R"(,0,0,0],"receipt":)", receipt, "}\n");
     }
     for (int j = 0; j < packet.frames; ++j) {
+      auto ctrl = game.skills ? reader.get<Controllers>() : Controllers{};
       auto f = reader.get<Frame>();
       const char *ended = f.ended ? "true" : "false";
       write_parts(s, R"({"type":"state","frame":{"ok":true,"schema":"native-normal-tick-capture.v1","atomic":true,)",
@@ -114,9 +151,9 @@ string json_lines(const Game &game) {
       else s += "null";
       write_parts(s, R"(,"crownsRaw":[)", f.crowns[0], ",", f.crowns[1], R"(],"snapshotHandles":0,"count":)",
                   f.count, R"(,"queuedCommands":)", f.queue, R"(,"players":[)");
-      emit_player(s, 0, f.players[0], f.crowns[0]);
+      emit_player(s, 0, f.players[0], f.crowns[0], ctrl.side[0], cache[0]);
       s += ',';
-      emit_player(s, 1, f.players[1], f.crowns[1]);
+      emit_player(s, 1, f.players[1], f.crowns[1], ctrl.side[1], cache[1]);
       s += R"(],"objects":[)";
       for (int i = 0; i < f.count; ++i) {
         if (i) s += ',';

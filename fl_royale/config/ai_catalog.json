@@ -4,13 +4,19 @@
   "models": [
     {
       "id": "hog26_tactics",
-      "label": "速猪 2.6 · 天梯后训练",
-      "description": "从终极冠军对局学习出牌时机、选牌和落点",
+      "label": "2.6 Hog Cycle · Distillation Round 7",
+      "description": "Evolved Cannon, Evolved Skeletons, and Hero Musketeer",
       "deck": "hog26",
-      "checkpoint": "../../artifacts/hog26-20261212/timing-20261216-102022/checkpoint-step-00009265.pt",
-      "sha256": "a8baca646f23ad967b77a8cfc82aa3abd544c55b3bd3266b057ce1851fec8f0d",
-      "replay_checkpoint": "../../artifacts/replay252k/hog26-champion-20261217/best.pt",
-      "replay_sha256": "057ad169c1ecff7fcc9dd3a3b80513f08077be38263f6bc80f2f77d485173d49"
+      "replay_checkpoint": "../../artifacts/replay252k/flroyale-live-1024-20261220-2147-r07/candidate.pt",
+      "replay_sha256": "61a44c34c31cc73f0534dca6fb38df6009fc8c46e2347501958d90fa752513d9"
+    },
+    {
+      "id": "firstlight_hog26_legacy",
+      "label": "2.6 Hog Cycle · FirstLight Legacy Specialist 2",
+      "description": "Original FirstLight weights with a separate V4 policy",
+      "deck": "hog26",
+      "checkpoint": "../../artifacts/external/firstlight/hog26-specialist2.pt",
+      "sha256": "dcd4f272f7c2277c32a6008a489d2995bf4d507a80053ac04140673d43976186"
     }
   ]
 }

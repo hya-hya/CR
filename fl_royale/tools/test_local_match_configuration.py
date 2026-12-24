@@ -39,7 +39,7 @@ class LocalMatchConfigurationTest(unittest.TestCase):
         human=[26000000,26000001,26000005,28000001,28000000,26000003,26000014,26000018]
         saved={"cards":[27000000,26000014,26000010,26000021,28000000,26000038,26000030,28000011],
                "forms":[1,2,1,0,0,0,0,0],"active":[1,2,1,0,0,0,0,0],"tower":159000002}
-        for model,default in (("replay252k","mirror"),("hog26","hog26")):
+        for model,default in (("firstlight_hog26_legacy","mirror"),("firstlight_hog26_legacy","hog26")):
             with self.subTest(model=model):
                 def battle(opponent):
                     return json.loads(create_match(json.dumps(human),model,opponent,default))["battle"]
@@ -64,7 +64,7 @@ class LocalMatchConfigurationTest(unittest.TestCase):
             ids=[cid]+[other for other in CARDS if other!=cid][:7]
             tower=list(TOWERS)[i%4]
             deck=dict(cards=ids,forms=[CARDS[c]["forms"] for c in ids],tower=tower)
-            battle=json.loads(create_match(json.dumps(deck),"replay252k"))["battle"]
+            battle=json.loads(create_match(json.dumps(deck),"firstlight_hog26_legacy"))["battle"]
             for owner in (0,1):
                 self.assertEqual(battle["hbd"][owner]["kt"],16)
                 self.assertEqual(battle[f"avatar{owner}"]["expLevel"],75)
@@ -72,6 +72,25 @@ class LocalMatchConfigurationTest(unittest.TestCase):
                 self.assertEqual(equipment["sc"][0]["l"],TOWERS[tower])
                 self.assertEqual([(r["d"], r["l"]) for r in equipment["sp"]],
                                  [(c,CARDS[c]["level"]) for c in ids])
+
+    @unittest.skipUnless(LEVEL == 16, "仅限 16.635.1 底包")
+    def test_flex_slot_evolution_hero_and_explicit_basic_reach_both_decks(self):
+        base = [26000000, 26000014, 26000018, 28000001, 28000000, 26000003, 26000001, 26000005]
+        for card, form in ((26000001, 1), (26000018, 2), (26000018, 0)):
+            with self.subTest(card=card, form=form):
+                cards = base.copy()
+                if card != cards[2]:
+                    k = cards.index(card)
+                    cards[2], cards[k] = cards[k], cards[2]
+                deck = dict(cards=cards, forms=[CARDS[c]["forms"] for c in cards],
+                            active=[1, 2, form, 0, 0, 0, 0, 0])
+                battle = json.loads(create_match(json.dumps(deck), "general"))["battle"]
+                for player in (0, 1):
+                    native = battle[f"deck{player}"]
+                    self.assertEqual(native["sp"][2]["d"], card)
+                    self.assertEqual(native["sp"][2].get("el", 0), form)
+                    self.assertEqual(native["cf"].get(CARDS[card]["name"], 0), form)
+                self.assertEqual(battle["deck0"], battle["deck1"])
 
     def test_unsupported_form_and_incomplete_deck_rejected(self):
         cards=[26000000,26000001,26000005,28000001,28000000,26000003,26000014,26000018]

@@ -89,7 +89,7 @@ public final class BattlePickerRouter {
             AiOpponentPicker.Catalog catalog = AiOpponentPicker.readCatalog(activity.getAssets());
             Set<String> available = availableModels(activity.getAssets(), catalog);
             if (available.isEmpty()) {
-                Toast.makeText(activity, "未找到可用的本地 AI 模型", Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity, "No local AI models are available", Toast.LENGTH_SHORT).show();
                 cancel(requestId);
                 return;
             }
@@ -98,7 +98,7 @@ public final class BattlePickerRouter {
                     () -> cancel(requestId));
         } catch (Exception failure) {
             Log.e(TAG, "Could not show opponent picker", failure);
-            Toast.makeText(activity, "无法打开 AI 选择", Toast.LENGTH_SHORT).show();
+            Toast.makeText(activity, "Could not open the AI picker", Toast.LENGTH_SHORT).show();
             cancel(requestId);
         }
     }
@@ -107,8 +107,10 @@ public final class BattlePickerRouter {
         Set<String> available = new HashSet<>();
         for (AiOpponentPicker.Choice choice : catalog.choices) {
             try {
-                OnDeviceOrtPolicy.ModelSpec spec = PolicyModelCatalog.forId(choice.id);
-                try (InputStream ignored = assets.open(spec.modelAsset)) {
+                String asset = AiDeckSettings.fixed(choice.id)
+                        ? "firstlight/models/hog26_tactics/replay.npz"
+                        : PolicyModelCatalog.forId(choice.id).modelAsset;
+                try (InputStream ignored = assets.open(asset)) {
                     available.add(choice.id);
                 }
             } catch (Exception missing) {
@@ -121,6 +123,10 @@ public final class BattlePickerRouter {
     private static void preload(Activity activity, AiOpponentPicker.Catalog catalog,
                                 long requestId, String id) {
         if (pendingRequest.get() != requestId) return;
+        if (AiDeckSettings.fixed(id)) {
+            finishReady(activity, catalog, requestId, id, null);
+            return;
+        }
         final Future<Long> ready;
         try {
             ready = GameOrtBootstrap.setModel(activity, id, PolicyModelCatalog.forId(id));
@@ -160,7 +166,7 @@ public final class BattlePickerRouter {
                                     GameOrtBootstrap.PolicyLease lease) {
         if (pendingRequest.get() != requestId) return;
         if (!isUsable(activity) || activity != currentGameActivity()
-                || !GameOrtBootstrap.isCurrent(lease)) {
+                || (!AiDeckSettings.fixed(id) && !GameOrtBootstrap.isCurrent(lease))) {
             cancel(requestId);
             return;
         }
@@ -171,7 +177,7 @@ public final class BattlePickerRouter {
         try {
             // The native implementation only stores this request in a mailbox.
             // libg scene setup must run later on its own game thread.
-            nativeOnBattleReady(requestId, id, lease.generation);
+            nativeOnBattleReady(requestId, id, AiDeckSettings.fixed(id) ? requestId : lease.generation);
             pendingRequest.compareAndSet(requestId, 0);
         } catch (UnsatisfiedLinkError failure) {
             Log.e(TAG, "Native battle callback is missing", failure);
@@ -183,7 +189,7 @@ public final class BattlePickerRouter {
         if (isUsable(activity)) {
             activity.runOnUiThread(() -> {
                 if (pendingRequest.get() == requestId && isUsable(activity)) {
-                    Toast.makeText(activity, "AI 模型加载失败", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, "Could not load the AI model", Toast.LENGTH_SHORT).show();
                 }
                 cancel(requestId);
             });

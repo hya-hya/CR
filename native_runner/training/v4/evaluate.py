@@ -1,6 +1,5 @@
 """Evaluate two checkpoints in complete, sequential offline native matches."""
 
-import argparse
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -9,8 +8,6 @@ import torch
 
 from ...battle_env import BattleEnvV1
 from ...contracts import ActionKind, ActionV1
-from ...native_types import DEFAULT_HOST, DEFAULT_PORT
-from ...match_factory import MatchConfig
 from ...rich_telemetry_adapter import RuntimeEffectCatalog
 from .expert import FIRST_POLICY_DECISION_TICK, POLICY_DECISION_TICKS
 from .factory import production_semantic_bundle
@@ -21,15 +18,13 @@ def evaluate(
     checkpoint_a,
     checkpoint_b,
     *,
+    native,
     games,
     match,
     output,
-    host=DEFAULT_HOST,
-    port=DEFAULT_PORT,
     ruleset_id=None,
     device="cpu",
     sample=False,
-    native=None,
 ):
     if games < 1:
         raise ValueError("games must be positive")
@@ -155,41 +150,3 @@ def evaluate(
         for session in sessions:
             session.end_episode()
         native.close_transport()
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint-a", required=True)
-    parser.add_argument("--checkpoint-b", required=True)
-    parser.add_argument("--games", type=int, default=2)
-    parser.add_argument("--match-config", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--sample", action="store_true")
-    parser.add_argument("--ruleset-id", default=None)
-    parser.add_argument("--seed", type=int, default=1)
-    args = parser.parse_args(argv)
-    config = json.loads(args.match_config.read_text(encoding="utf-8")) if args.match_config else {}
-    for key in ("owner0_account_id", "owner1_account_id"):
-        config.pop(key, None)
-    config["seed"] = args.seed
-    torch.set_num_threads(1)
-    evaluate(
-        args.checkpoint_a,
-        args.checkpoint_b,
-        games=args.games,
-        match=MatchConfig(**config),
-        output=args.output,
-        host=args.host,
-        port=args.port,
-        device=args.device,
-        sample=args.sample,
-        ruleset_id=args.ruleset_id,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

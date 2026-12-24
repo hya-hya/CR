@@ -7,15 +7,10 @@ from dataclasses import replace
 from functools import cache
 import gzip
 import hashlib
-import ipaddress
 import json
 import orjson
-import math
-import os
 from pathlib import Path
 import re
-import socket
-import time
 from types import SimpleNamespace
 import uuid
 
@@ -25,13 +20,12 @@ from native_runner.contracts import content_hash
 from native_runner.native_types import NATIVE_OBJECT_ID_ENTITY_KEY_TAG, RunnerError, decode_native_card_parameter
 
 PACKAGE = "com.firstlight.ppo"
-SOCKET_NAME = "firstlight.ppo.v16"
-FACTORY = "native_runner.training.v4.offline_backend_fl16:fl16_backend"
 # 引擎启动时把已核验的 assets/fingerprint.json 中的 \/ 重写为 /，其余字节不变。
 # 从原始底包复算，和实际测得的摘要一起绑定续训，不能在局间切换。
 RUNTIME_FINGERPRINT = "b9431ef21559959babfcbfb1d847f2a0bfd1c0c94804e452fa9c63aec52932c3"
 _MAX_RESPONSE = 1024 * 1024
 _MAX_INPUT = 65536
+MAX_BATCH_BYTES = 160 * 1024 * 1024
 
 
 @cache
@@ -54,9 +48,9 @@ def _training_snapshot(raw, generation):
     )
 
     snapshot = synth_rich_snapshot(raw, generation)
-    players = dict(snapshot.players)
+    players = {}
     for owner, player in enumerate(raw["players"]):
-        base = players[owner]
+        base = snapshot.players[owner]
         controllers = player.get("abilityRuntime")
         if controllers is None or not base.owner_root_validated:
             players[owner] = replace(base, ability_runtime=None)
@@ -93,7 +87,7 @@ def _training_snapshot(raw, generation):
                 owner=owner, ordinary_player=player,
             )
             players[owner] = replace(base, ability_runtime=typed.ability_runtime)
-    return replace(snapshot, players=players)
+    return replace(snapshot, players={**snapshot.players, **players}) if players else snapshot
 
 
 def _integer(value, name: str) -> int:
@@ -212,22 +206,12 @@ def prepare_training_match(match):
 
 
 class _Fl16OfflineBackend:
-    """单连接独占一个训练世界；有副作用的请求在断线或超时后绝不重发。"""
+    """世界由本机批次或只读归档提供。带副作用的请求在断线或超时后绝不重发。"""
 
     prepare_training_match = staticmethod(prepare_training_match)
     offline_selfplay = True
 
-    def __init__(self, host: str, port: int, timeout: float, *, expected_probe=None, records=None) -> None:
-        if host == "localhost":
-            host = "127.0.0.1"
-        try:
-            if not ipaddress.ip_address(host).is_loopback:
-                raise ValueError
-        except ValueError as error:
-            raise RunnerError("离线训练只允许本机回环地址上的 ADB 转发") from error
-        if type(port) is not int or not 0 < port < 65536 or not math.isfinite(timeout) or timeout <= 0:
-            raise RunnerError("训练桥端口或超时无效")
-        self._host, self._port, self._timeout = host, port, timeout
+    def __init__(self, *, expected_probe=None, records=None) -> None:
         self._expected_probe = expected_probe
         self._records = Path(records) if records else None
         self._record = None
@@ -237,35 +221,8 @@ class _Fl16OfflineBackend:
         self._sha = ""
         self._seed = None
         self._identity = None
-        self._client_sha = _sha256(Path(__file__).read_bytes())
+        self._client_sha = None
         self.training_evidence = {}
-
-    def __enter__(self):
-        if self._conn is not None:
-            raise RunnerError("训练桥连接不能重复进入")
-        try:
-            self._conn = socket.create_connection((self._host, self._port), timeout=self._timeout)
-            self._conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self._reader = self._conn.makefile("rb")
-            end = time.monotonic() + self._timeout
-            while self._request("ready").get("ready") is not True:
-                if time.monotonic() >= end:
-                    raise RunnerError("离线训练引擎未就绪")
-                time.sleep(0.2)
-            return self
-        except OSError as error:
-            self._disconnect()
-            raise RunnerError(f"无法连接离线训练包的 ADB 本地转发：{error}") from error
-        except BaseException:
-            self._disconnect()
-            raise
-
-    def __exit__(self, exc_type, exc, tb):
-        if exc_type is not None:
-            self._disconnect()
-        else:
-            self.close()
-        return False
 
     def _disconnect(self):
         if self._reader is not None:
@@ -282,7 +239,8 @@ class _Fl16OfflineBackend:
         if self._conn is None:
             raise RunnerError("训练桥没有活动连接")
         wire = command.encode("utf-8") + b"\n"
-        if len(wire) > _MAX_INPUT or any(char in command for char in "\n\r\0"):
+        limit = 4 * 1024 * 1024 if command.startswith(("group ", "roll ")) else _MAX_INPUT
+        if len(wire) > limit or any(char in command for char in "\n\r\0"):
             raise RunnerError("训练桥请求过大或含有非法分隔符")
         op = command.split(" ", 1)[0]
         try:
@@ -302,6 +260,19 @@ class _Fl16OfflineBackend:
 
     def batch_request(self, command: str) -> bytes:
         """一次读完整个训练批的二进制回复。连接异常时禁用重试，避免重复执行。"""
+        if command.startswith("roll v4 "):
+            raise ValueError("完整观测逐拍推进只支持 batch_request_into")
+        return self._read_batch(command, None)
+
+    def batch_request_into(self, command: str, buffer) -> int:
+        """完整观测直接读入调度器的共享区，返回本次有效字节数。"""
+        with memoryview(buffer) as view:
+            if (not command.startswith("roll v4 ") or view.readonly or not view.c_contiguous
+                    or view.format != "B" or view.ndim != 1 or len(view) < MAX_BATCH_BYTES):
+                raise ValueError("完整观测需要可写的批次共享区")
+            return self._read_batch(command, view)
+
+    def _read_batch(self, command: str, buffer: memoryview | None) -> bytes | int:
         if (not self._identity or self._identity.get("batch_v") != 1 or self._generation
                 or command.partition(" ")[0] not in ("group", "roll")):
             raise RunnerError("批次训练需要已核验且没有活动单局的新版训练桥")
@@ -311,8 +282,20 @@ class _Fl16OfflineBackend:
             if type(self.batch_engine_ns) is not int or self.batch_engine_ns < 0:
                 raise ValueError("引擎计时无效")
             size = header.get("bytes")
-            if header.get("batch_v") != 1 or type(size) is not int or not 104 <= size <= 5 * 1024 * 1024:
+            # Complete-observation V4 replies are newline-delimited JSON, not indexed.
+            # A last singleton may return only the 12-byte success acknowledgement.
+            minimum = len(b'{"ok":true}\n') if command.startswith("roll v4 ") else 104
+            if header.get("batch_v") != 1 or type(size) is not int or not minimum <= size <= MAX_BATCH_BYTES:
                 raise ValueError("批次包头或长度无效")
+            if buffer is not None:
+                # 沿用读包头的缓冲流，避免丢掉 readline 已预读的首段帧。
+                offset = 0
+                while offset < size:
+                    count = self._reader.readinto(buffer[offset:size])
+                    if not count:
+                        raise ValueError("批次响应不完整")
+                    offset += count
+                return size
             payload = self._reader.read(size)
             if len(payload) != size:
                 raise ValueError("批次响应不完整")
@@ -334,7 +317,11 @@ class _Fl16OfflineBackend:
         return self.describe()
 
     def _check_files(self, command: str) -> dict:
-        if _sha256(Path(__file__).read_bytes()) != self._client_sha:
+        # 历史归档保留原协议的身份核验。并发世界使用已固定的本机身份。
+        current = _sha256(Path(__file__).read_bytes())
+        if self._client_sha is None:
+            self._client_sha = current
+        if current != self._client_sha:
             raise RunnerError("Python 训练桥在运行期间发生变化")
         actual = _identity(self._request(command), self._client_sha, self._expected_probe)
         if self._identity is not None and self._identity != actual:
@@ -575,12 +562,3 @@ class _Fl16OfflineBackend:
             self._end_match()
         finally:
             self._disconnect()
-
-
-def fl16_backend():
-    """只使用已转发到本机回环的独立离线包。不会安装应用或启动设备。"""
-    return _Fl16OfflineBackend(
-        os.environ.get("FL16_PPO_HOST", "127.0.0.1"), int(os.environ.get("FL16_PPO_PORT", "26790")),
-        float(os.environ.get("FL16_PPO_TIMEOUT", "45")), expected_probe=os.environ.get("FL16_PPO_PROBE_SHA256"),
-        records=os.environ.get("FL16_PPO_RECORDS"),
-    )

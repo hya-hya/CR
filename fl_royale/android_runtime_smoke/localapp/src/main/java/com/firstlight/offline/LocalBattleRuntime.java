@@ -67,7 +67,6 @@ public final class LocalBattleRuntime {
                 homeFixture=withPlayerName(fixture,playerName());
                 nativeBootReady(homeFixture);
                 Log.i(TAG,"Offline runtime ready ms="+(System.nanoTime()-began)/1e6);
-                if ("com.firstlight.ppo".equals(app.getPackageName())) return;
                 try {
                     module.callAttr("prewarm");
                 } catch(Exception error) {
@@ -76,13 +75,6 @@ public final class LocalBattleRuntime {
                 if (AiDeckSettings.fixed(PolicyModelCatalog.DEFAULT_ID)) {
                     py.getModule("replay_policy").get("Hog26Policy").callAttr("load",app.getPackageResourcePath());
                     Log.i(TAG,"Hog26 已校验并加载速猪局势模型");
-                } else if ("replay252k".equals(PolicyModelCatalog.DEFAULT_ID)) {
-                    try {
-                        py.getModule("replay_policy").get("ReplayPolicy").callAttr("load",app.getPackageResourcePath());
-                        Log.i(TAG,"Replay252k ready");
-                    } catch (Exception e) {
-                        Log.e(TAG,"Replay252k preload failed",e);
-                    }
                 }
             } catch(Throwable error) { started.set(false); Log.e(TAG,"Offline bootstrap failed",error); showResult(0,-2); }
         }), 800);
@@ -107,12 +99,19 @@ public final class LocalBattleRuntime {
     public static void prepareMatch(long request,String aiId,String deck) {
         worker.execute(() -> {
             try {
-                GameOrtBootstrap.PolicyLease selected=GameOrtBootstrap.acquire();
-                if(selected.policy==null || !aiId.equals(selected.aiId) || !GameOrtBootstrap.isCurrent(selected))
-                    throw new IllegalStateException("Selected policy changed");
+                JSONObject config;
+                if (AiDeckSettings.fixed(aiId)) {
+                    Python.getInstance().getModule("replay_policy").get("Hog26Policy")
+                            .callAttr("load",application.getPackageResourcePath());
+                    config=new JSONObject();
+                } else {
+                    GameOrtBootstrap.PolicyLease selected=GameOrtBootstrap.acquire();
+                    if(selected.policy==null || !aiId.equals(selected.aiId) || !GameOrtBootstrap.isCurrent(selected))
+                        throw new IllegalStateException("Selected policy changed");
+                    config=new JSONObject(selected.policy.schemaJson());
+                }
                 String opponent=AiDeckSettings.savedDeck(application,aiId);
-                schema=new JSONObject(selected.policy.schemaJson())
-                        .put("opponentId",aiId).put("apkPath",application.getPackageResourcePath()).toString();
+                schema=config.put("opponentId",aiId).put("apkPath",application.getPackageResourcePath()).toString();
                 String defaultDeck=null;
                 String opponentName=null;
                 for(AiOpponentPicker.Choice choice:AiOpponentPicker.readCatalog(application.getAssets()).choices)
@@ -128,6 +127,7 @@ public final class LocalBattleRuntime {
                 JSONObject home=battle.getJSONArray("hbd").getJSONObject(0);
                 Log.i(TAG,"Local fixture ready ai="+aiId+" equipment="+new JSONObject()
                     .put("ai_name",opponentName)
+                    .put("ai_forms",battle.getJSONObject("deck1").optJSONObject("cf"))
                     .put("human_tower",battle.getJSONObject("deck0").getJSONArray("sc").getJSONObject(0).getInt("d"))
                     .put("ai_tower",battle.getJSONObject("deck1").getJSONArray("sc").getJSONObject(0).getInt("d"))
                     .put("emote_slots",home.getJSONObject("em").optJSONArray("de"))
@@ -142,10 +142,12 @@ public final class LocalBattleRuntime {
         activeGeneration=generation;
         worker.execute(() -> {
             try {
-                lease=GameOrtBootstrap.acquire();
-                if(lease.policy==null) throw new IllegalStateException("Policy unavailable");
-                recurrent=new RecurrentPolicySession(lease.policy);
-                recurrent.beginBattle(generation,new JSONObject(matchConfiguration).getLong("rndSeed")).get();
+                if (!AiDeckSettings.fixed(new JSONObject(schema).getString("opponentId"))) {
+                    lease=GameOrtBootstrap.acquire();
+                    if(lease.policy==null) throw new IllegalStateException("Policy unavailable");
+                    recurrent=new RecurrentPolicySession(lease.policy);
+                    recurrent.beginBattle(generation,new JSONObject(matchConfiguration).getLong("rndSeed")).get();
+                }
                 String result=module.callAttr("run_device_match",generation,schema,matchConfiguration).toString();
                 Log.i(TAG,"Battle completed "+result);
             } catch(Throwable error) {
@@ -178,10 +180,10 @@ public final class LocalBattleRuntime {
             if(generation!=0 && (generation!=activeGeneration || generation==abandonedGeneration)) return;
             if(resultDialog!=null && resultDialog.isShowing()) return;
             if(leaveDialog!=null) leaveDialog.dismiss();
-            String title=winner==-3?"卡组未完成":winner==-2?"本地对局暂时无法继续":winner==0?"胜利":winner==1?"战败":winner==-1?"平局":"结果未知";
-            String message=winner==-3?"请在卡组中配置八张不同的卡牌。":winner==-2?"运行记录已保存在设备日志中。":"离线对局已结束。";
+            String title=winner==-3?"Deck incomplete":winner==-2?"Local battle unavailable":winner==0?"Victory":winner==1?"Defeat":winner==-1?"Draw":"Result unknown";
+            String message=winner==-3?"Add eight different cards to your deck.":winner==-2?"Details were saved in the device log.":"The offline battle has ended.";
             resultDialog=new AlertDialog.Builder(current,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle(title).setMessage(message).setCancelable(false)
-                .setPositiveButton(generation==0?"确定":"返回大厅",(dialog,which) -> {
+                .setPositiveButton(generation==0?"OK":"Return to Lobby",(dialog,which) -> {
                     if(generation!=0) { activeGeneration=0; nativeReturnHome(); }
                 }).show();
         });
@@ -193,9 +195,9 @@ public final class LocalBattleRuntime {
         if(generation==0 || activity==null) return false;
         if(resultDialog!=null && resultDialog.isShowing() || leaveDialog!=null && leaveDialog.isShowing()) return true;
         leaveDialog=new AlertDialog.Builder(activity,android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setTitle("退出本局？").setMessage("返回大厅后可以选择 AI 并开始新对局。")
-            .setNegativeButton("继续对局",null)
-            .setPositiveButton("返回大厅",(dialog,which) -> {
+            .setTitle("Leave this battle?").setMessage("You can choose an AI and start a new battle from the lobby.")
+            .setNegativeButton("Keep Playing",null)
+            .setPositiveButton("Return to Lobby",(dialog,which) -> {
                 abandonedGeneration=generation; activeGeneration=0; nativeReturnHome();
             }).show();
         return true;
@@ -208,7 +210,7 @@ public final class LocalBattleRuntime {
     public static void showOfflineFeatureNotice() {
         Activity current=activity;
         if(current!=null) current.runOnUiThread(() -> android.widget.Toast.makeText(current,
-            "离线版支持卡组编辑和 AI 对战",android.widget.Toast.LENGTH_SHORT).show());
+            "Edit your deck and battle AI offline",android.widget.Toast.LENGTH_SHORT).show());
     }
 
     public static void updatePlayerDeck(String deck) { AiDeckSettings.updatePlayerDeck(deck); }
@@ -223,18 +225,18 @@ public final class LocalBattleRuntime {
             try {
                 AiOpponentPicker.Catalog catalog=AiOpponentPicker.readCatalog(current.getAssets());
                 if(catalog.choices.size()==1 && AiDeckSettings.fixed(catalog.defaultId)) {
-                    android.widget.Toast.makeText(current,"速猪专精固定使用 2.6 速猪",android.widget.Toast.LENGTH_SHORT).show();
+                    android.widget.Toast.makeText(current,"The Hog specialist uses a fixed 2.6 Hog Cycle deck",android.widget.Toast.LENGTH_SHORT).show();
                     return;
                 }
                 boolean saved=AiDeckSettings.saveForAll(current,catalog,deck);
-                message=saved?"可配卡的 AI 已使用当前卡组":"保存失败，请重试";
+                message=saved?"Current deck saved for customizable AI opponents":"Could not save. Try again.";
                 if(saved) Log.i(TAG,"AI deck saved for all models count="+catalog.choices.size()+
                     " deck="+AiDeckSettings.savedDeck(current,catalog.defaultId));
             } catch(org.json.JSONException invalid) {
-                message="请先配置完整的八张牌和塔楼部队";
+                message="Add eight cards and a Tower Troop first";
             } catch(Exception error) {
                 Log.e(TAG,"Saving deck for all AI failed",error);
-                message="保存失败，请重试";
+                message="Could not save. Try again.";
             }
             android.widget.Toast.makeText(current,message,android.widget.Toast.LENGTH_SHORT).show();
         });
@@ -271,14 +273,14 @@ public final class LocalBattleRuntime {
             container.setPadding(inset,0,inset,0);
             container.addView(input);
             AlertDialog dialog=new AlertDialog.Builder(current,android.R.style.Theme_Material_Light_Dialog_Alert)
-                .setTitle("修改昵称").setMessage("昵称会保存在本机，用于大厅和对局。")
-                .setView(container).setNegativeButton("取消",null).setPositiveButton("保存",null).create();
+                .setTitle("Change Name").setMessage("Your name is saved on this device and shown in the lobby and in battles.")
+                .setView(container).setNegativeButton("Cancel",null).setPositiveButton("Save",null).create();
             renameDialog=dialog;
             dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
                 String name=input.getText().toString().trim();
                 boolean valid=!name.isEmpty() && name.codePointCount(0,name.length())<=16;
                 for(int i=0;i<name.length();i++) if(Character.isISOControl(name.charAt(i))) valid=false;
-                if(!valid) { input.setError("请输入 1–16 个字符的昵称"); return; }
+                if(!valid) { input.setError("Enter a name with 1–16 characters"); return; }
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
                 dialog.setCancelable(false);
@@ -296,7 +298,7 @@ public final class LocalBattleRuntime {
                         Log.e(TAG,"Local rename failed",error);
                         current.runOnUiThread(() -> {
             if(current!=activity || current.isDestroyed()) return;
-                            input.setError("保存失败，请重试");
+                            input.setError("Could not save. Try again.");
                             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
                             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
                             dialog.setCancelable(true);

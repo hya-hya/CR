@@ -9,8 +9,21 @@ import re
 import zstandard
 
 from native_runner.training.replay252k import arena_runtime, volume
-from tools.benchmark_replay252k_arena import verify
+from native_runner.training.replay252k import duel, reinforcement as rl
+from tools.verify_replay252k_progress import audit_game
 from tools.verify_ppo_fl16 import require
+
+
+def verify(out, report, backend):
+    checks = []
+    for game in report["result"]["games"]:
+        a = b = duel.HOG
+        if "hog_owner" in game:
+            deck = tuple(game["deck"])
+            a, b = (deck, duel.HOG) if game["hog_owner"] else (duel.HOG, deck)
+        match = rl.MatchConfig(deck0=a, deck1=b, seed=game["seed"], location=15000000)
+        checks.append(audit_game(out, game, backend, match))
+    report["checks"] = checks
 
 
 def inspect_sample(directory):

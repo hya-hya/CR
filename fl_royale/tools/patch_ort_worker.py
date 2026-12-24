@@ -59,11 +59,14 @@ def load_models() -> list[dict[str, object]]:
         key = entry["id"]
         if not re.fullmatch("[a-z0-9_]{1,48}", key) or row["id"] != key or row["sha256"] != entry["checkpoint_sha256"]:
             raise ValueError("自训模型标识或权重摘要不一致")
-        for name, field in (("policy.onnx", "asset"), ("schema.json", "schema_asset"), ("binding.json", "binding_asset")):
+        if key == "hog26_tactics" and (set(entry["files"]) != {"replay.npz"}
+                or entry["checkpoint_sha256"] != entry["replay_checkpoint_sha256"]):
+            raise ValueError("速猪只能打包一份独立权重")
+        for name, field in () if key == "hog26_tactics" else (("policy.onnx", "asset"), ("schema.json", "schema_asset"), ("binding.json", "binding_asset")):
             path = f"firstlight/models/{key}/{name}"
             if entry[field] != path or entry["files"][name] != digest(ASSETS / path):
                 raise ValueError(f"端上推理文件校验失败 {name}")
-        if key in ("replay252k", "hog26_tactics"):
+        if key == "hog26_tactics":
             if (entry["files"].get("replay.npz") != digest(ASSETS / f"firstlight/models/{key}/replay.npz")
                     or row["replay_sha256"] != entry["replay_checkpoint_sha256"]
                     or row["replay_asset_sha256"] != entry["files"]["replay.npz"]):
@@ -117,10 +120,6 @@ def patch(decoded: pathlib.Path, smoke_decoded: pathlib.Path) -> dict[str, objec
         list(smoke_decoded.glob("smali*/com/firstlight/offline/RecurrentPolicySession.smali")),
         "recurrent policy session class",
     ).parent
-    loopback_source = exactly_one(
-        list(smoke_decoded.glob("smali*/com/firstlight/offline/LoopbackProbeSession.smali")),
-        "loopback probe session class",
-    ).parent
     ort_classes = sorted(ort_source.glob("*.smali"))
     worker_classes = sorted(worker_source.glob("OnDeviceOrtPolicy*.smali"))
     bridge_classes = sorted(bridge_source.glob("GameOrtBootstrap*.smali"))
@@ -129,13 +128,12 @@ def patch(decoded: pathlib.Path, smoke_decoded: pathlib.Path) -> dict[str, objec
     router_classes = sorted(router_source.glob("BattlePickerRouter*.smali"))
     catalog_classes = sorted(catalog_source.glob("PolicyModelCatalog*.smali"))
     recurrent_classes = sorted(recurrent_source.glob("RecurrentPolicySession*.smali"))
-    loopback_classes = sorted(loopback_source.glob("LoopbackProbeSession*.smali"))
     waydroid_classes = sorted(worker_source.glob("WaydroidPolicy*.smali"))
     aidl_classes = sorted(worker_source.glob("ILocalPolicy*.smali"))
     target_smali = decoded / "smali"
     sources = (*ort_classes, *worker_classes, *bridge_classes, *picker_classes, *deck_classes,
                *router_classes,
-               *catalog_classes, *recurrent_classes, *loopback_classes,
+               *catalog_classes, *recurrent_classes,
                *waydroid_classes, *aidl_classes)
     for source in sources:
         package = "ai/onnxruntime" if source.parent == ort_source else "com/firstlight/offline"
@@ -144,7 +142,7 @@ def patch(decoded: pathlib.Path, smoke_decoded: pathlib.Path) -> dict[str, objec
 
     aar = BUILD / "tools/onnxruntime-android-1.30.0.aar"
     models = load_models()
-    files = [model[key] for model in models for key in ("asset", "schema_asset", "binding_asset")]
+    files = [model[key] for model in models if model["id"] != "hog26_tactics" for key in ("asset", "schema_asset", "binding_asset")]
     files.extend(f"firstlight/models/{model['id']}/replay.npz" for model in models if "replay.npz" in model["files"])
     files.append("firstlight/ai_catalog.json")
     with zipfile.ZipFile(aar) as archive:
@@ -196,7 +194,6 @@ def patch(decoded: pathlib.Path, smoke_decoded: pathlib.Path) -> dict[str, objec
         "router_classes": len(router_classes),
         "catalog_classes": len(catalog_classes),
         "recurrent_classes": len(recurrent_classes),
-        "loopback_classes": len(loopback_classes),
         "model_catalog_sha256": digest(BUILD / "android_model_catalog.json"),
         "models": [{key: model[key] for key in ("id", "asset", "sha256", "bytes")}
                    for model in models],

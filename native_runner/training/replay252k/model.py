@@ -52,27 +52,28 @@ class Block(nn.Module):
         return x + self.ff(x)
 
 
+def prefix_rotation(history, player, *, with_cells=False):
+    """按指定阵营获取每个历史前缀的轮转和可见落点。"""
+    card, owner = history[..., 0].long(), history[..., 1]
+    cells = None
+    valid = (card >= 2) & (owner == player)
+    count = valid.cumsum(1, dtype=t.int32).unsqueeze(-1)
+    stamps = count.new_zeros((*card.shape, 124))
+    # 编码高位为出牌序号，低位为可见格编号。同一张牌的新记录总比旧记录大。
+    stamp = count
+    if with_cells:
+        stamp = count * 577 + history[..., 2:3].int()
+    stamps.scatter_(2, card.unsqueeze(-1), stamp * valid.unsqueeze(-1))
+    last = stamps.cummax(1).values
+    if with_cells:
+        cells = last % 577
+        last = last // 577
+    return t.where(last > 0, (count - last + 1).clamp_max(16), 0), cells
+
+
 def rotation_history(history, side, *, with_cells=False):
     """按行动方计算上次出牌距今的轮转步数。0 为未见，1 为刚打出，16 为长尾。"""
-    card, owner = history[..., 0].long(), history[..., 1]
-    plays = card >= 2
-    # 前缀计数与最后一次出牌序号均只含当前输入及之前的事件。
-    ages = []
-    cells = []
-    for player in (1, 2):
-        valid = plays & (owner == player)
-        count = valid.cumsum(1, dtype=t.int32).unsqueeze(-1)
-        stamps = count.new_zeros((*card.shape, 124))
-        # 编码高位为出牌序号，低位为可见格编号。同一张牌的新记录总比旧记录大。
-        stamp = count
-        if with_cells:
-            stamp = count * 577 + history[..., 2:3].int()
-        stamps.scatter_(2, card.unsqueeze(-1), stamp * valid.unsqueeze(-1))
-        last = stamps.cummax(1).values
-        if with_cells:
-            cells.append(last % 577)
-            last = last // 577
-        ages.append(t.where(last > 0, (count - last + 1).clamp_max(16), 0))
+    ages, cells = zip(*(prefix_rotation(history, player, with_cells=with_cells) for player in (1, 2)))
     second = (side == 2).unsqueeze(-1)
     age = t.where(second, ages[1], ages[0]).long()
     previous = t.where(second, cells[1], cells[0]) if with_cells else None

@@ -351,6 +351,39 @@ def _observation(*, skeleton_count: int = 15) -> ObservationV1:
     )
 
 
+def test_frozen_teacher_reuses_only_unchanged_inputs_within_one_episode() -> None:
+    view = _tensorizer(*_semantic_catalog())
+    view.reuse_readonly_tensors = True
+    reference = _tensorizer(*_semantic_catalog())
+    obs = _observation()
+
+    def compare(current):
+        actual, expected = view.tensorize(current), reference.tensorize(current)
+        for key in ("own_cards", "opponent_cards", "towers", "candidates"):
+            for f in fields(getattr(actual, key)):
+                assert torch.equal(getattr(getattr(actual, key), f.name), getattr(getattr(expected, key), f.name))
+        return actual
+
+    first = compare(obs)
+    mask = replace(obs.action_mask, reasons={**obs.action_mask.reasons, "effective_elixir": 9.5})
+    second = compare(replace(obs, tick=obs.tick + 5, action_mask=mask))
+    assert first.own_cards.card_vocab_id is second.own_cards.card_vocab_id
+    assert first.towers.features is second.towers.features
+    assert first.candidates.placement is second.candidates.placement
+    assert first.candidates.elixir.item() == 10 and second.candidates.elixir.item() == 9.5
+    damaged = replace(obs.towers[0], hitpoints=2300.0)
+    changed = replace(mask, ability_sources=(), hand_slots=(True, False, True, True))
+    third = compare(replace(obs, tick=obs.tick + 10, towers=(damaged, *obs.towers[1:]), action_mask=changed))
+    assert not torch.equal(first.candidates.mask, third.candidates.mask)
+    assert not torch.equal(first.towers.features, third.towers.features)
+    view.end_episode()
+    view.start_episode(obs)
+    reset = view.tensorize(obs)
+    assert reset.own_cards.mask is not first.own_cards.mask
+    assert reset.towers.features is not first.towers.features
+    assert reset.candidates.placement is not first.candidates.placement
+
+
 def test_live_tensorizer_builds_sorted_cards_grouped_children_and_candidates() -> None:
     specs, catalog, abilities, archetypes = _semantic_catalog()
     tensorizer = _tensorizer(

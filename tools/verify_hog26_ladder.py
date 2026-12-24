@@ -13,15 +13,16 @@ from tools.verify_replay252k_progress import audit
 
 
 def verify(data, parent, general, run, evaluation, *, mirror=False):
-    recipe = ladder.MIRROR if mirror else ladder.RECIPE
+    recipes = (ladder.MIRROR, ladder.LEGACY_MIRROR) if mirror else (ladder.RECIPE, ladder.LEGACY_RECIPE)
     checkpoint = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
-    if (checkpoint.get("ladder") != recipe or checkpoint["epochs"] != 1
+    recipe = checkpoint.get("ladder")
+    if (recipe not in recipes or checkpoint["epochs"] != 1
             or train.digest(parent / "best.pt") != checkpoint["parent_sha256"]
             or train.digest(general / "best.pt") != checkpoint["general_sha256"]):
         raise ValueError("父模型、训练轮次或冻结对手不符")
     training = audit(run)
     meta = checkpoint["metrics"]
-    target = volume.ARENA_GAMES
+    target = training["target_per_stage"]
     raw = (run / "arena-progress.pt").read_bytes()
     saved = torch.load(io.BytesIO(raw[32:]), map_location="cpu", weights_only=True)
     if (saved["key"]["identity"]["parent_sha256"] != checkpoint["parent_sha256"]
@@ -54,7 +55,7 @@ def verify(data, parent, general, run, evaluation, *, mirror=False):
     verdict = test["verdict"]
     return dict(scope="fl16-offline", sha256=train.digest(run / "best.pt"),
                 parent_sha256=checkpoint["parent_sha256"], general_sha256=checkpoint["general_sha256"],
-                runtime=training["runtime"], ladder=recipe,
+                runtime=training["runtime"], ladder=test["matchup" if mirror else "ladder"],
                 prior_start=checkpoint["hog26_tactics"]["start"], prior_end=meta["duels"]["prior_end"],
                 offline=training["offline"], stages=stages, evaluation=test, success=verdict["passed"])
 
