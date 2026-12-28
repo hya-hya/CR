@@ -1,13 +1,13 @@
 """rich_synth — 普通 采集帧 帧 → RichTelemetrySnapshot 合成。
 
 训练侧链约定 engine observe_atomic 返回 (ordinary, rich) 原子对；外部观测端
-（memreader feed / crx headless 训练场）没有引擎侧 rich 事件环，用普通帧
+（采集帧 / 无界面训练场）没有引擎侧 rich 事件环，用普通帧
 全真字段合成快照顶替——entity_key/owner/card/oid 全真、rich-only 字段置
 None、combat/phase/visibility/remaining 运行时为空（capability 记
 external_unavailable）。
 
 原实现在 native_runner/natobs_env.NativeObsEnv._synth_snapshot；抽到此中立
-模块后在线（natobs）与离线（crx env.observe_atomic）共用同一份合成代码。
+模块后在线与离线共用同一份合成代码。
 """
 from __future__ import annotations
 

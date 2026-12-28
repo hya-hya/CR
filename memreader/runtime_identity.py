@@ -293,35 +293,18 @@ def inspect_runtime(pid: int, session: str, stage: str, *, world: str | None = N
     return runtime_event(session, stage, identity=identity, world=world)
 
 
-def recorded_runtime(path: Path, world: str | None = None) -> dict:
-    """只提取实战环境基准，不给对局判定回放通过。"""
-    from tools.verify_battle_replay import load_capture
-
-    capture = load_capture(path, world=world)
-    if not capture.header or capture.header["source"] != "live" or not capture.world:
-        raise ValueError("需要有原始采集标记的实战存档")
-    before, after = capture.runtime_before, capture.runtime_after
-    if not valid_runtime(before) or not valid_runtime(after):
-        raise ValueError("实战存档缺少有效的开局前或终局后环境指纹")
-    if changes := runtime_differences(before, after):
-        raise ValueError(f"实战期间环境发生变化：{', '.join(changes)}")
-    return before
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="读取运行中的国际服客户端环境指纹")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--pid", type=int, help="本机 Waydroid 游戏主进程 PID")
     source.add_argument("--check-install", type=Path, help="仅核对安装目录的分包和引擎兼容性，不生成环境指纹")
     source.add_argument("--check-arch-apk", type=Path, help="仅比对 x86_64 分包内的引擎摘要，不验证安装或签名")
-    source.add_argument("--from-capture", type=Path, help="从实战原始 JSONL 提取前后一致的环境指纹")
-    parser.add_argument("--world", help="选择实战存档中的单局 world")
     parser.add_argument("--out", type=Path, help="新建指纹文件，拒绝覆盖已有基准")
     args = parser.parse_args(argv)
     try:
         if args.check_install is not None or args.check_arch_apk is not None:
-            if args.world is not None or args.out is not None:
-                parser.error("静态核验不生成运行时指纹，不能与 --world 或 --out 同用")
+            if args.out is not None:
+                parser.error("静态核验不生成运行时指纹，不能与 --out 同用")
             if args.check_arch_apk is not None:
                 apk = args.check_arch_apk
                 scope = "arch_apk_only"
@@ -333,12 +316,9 @@ def main(argv=None) -> int:
             status = engine_status(client)
             print(json.dumps({"scope": scope, **client, **status}, indent=2))
             return 0 if status["supported_engine"] else 1
-        if args.from_capture is not None:
-            identity = recorded_runtime(args.from_capture, args.world)
-        else:
-            if args.pid <= 0 or args.world is not None:
-                parser.error("PID 必须为正整数，--world 仅适用于 --from-capture")
-            identity = process_runtime(args.pid)
+        if args.pid <= 0:
+            parser.error("PID 必须为正整数")
+        identity = process_runtime(args.pid)
         output = json.dumps(identity, ensure_ascii=False, indent=2)
         if args.out:
             with args.out.open("x", encoding="utf-8") as destination:

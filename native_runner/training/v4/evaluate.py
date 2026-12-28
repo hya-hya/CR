@@ -32,9 +32,9 @@ def evaluate(
     output.mkdir(parents=True, exist_ok=True)
     policies = [load_policy_v4(path, device=device) for path in (checkpoint_a, checkpoint_b)]
     bundle = production_semantic_bundle()
-    # native=CrxEnv：离线训练场 headless libg.so 直驱（socket 协议层已退役）。
+    # native：离线训练场的无界面引擎实例（socket 协议层已退役）。
     if native is None:
-        raise RuntimeError("evaluate 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
+        raise RuntimeError("evaluate 需要无界面引擎实例（socket 协议层已退役）")
     native.public_card_play_events_from_combat_ring = True
     environment = BattleEnvV1(
         native=native,

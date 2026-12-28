@@ -35,9 +35,6 @@ def _resolve_install_adb(explicit: str | None, serial: str | None) -> list[str]:
     elif env_adb := os.environ.get("CR_ADB"):
         cmd = [env_adb]
     else:
-        waydroid_bridge = ROOT.parent / "tools/waydroid_adb.py"
-        if waydroid_bridge.is_file() and (serial in (None, "waydroid")):
-            return [sys.executable, str(waydroid_bridge)]
         _, build_config, _, _ = _load_tools()
         cfg = build_config.load()
         sdk_adb = build_config.resolve_tool(cfg["android_sdk"] / "platform-tools", "adb", ".exe")
@@ -46,7 +43,7 @@ def _resolve_install_adb(explicit: str | None, serial: str | None) -> list[str]:
         elif found := shutil.which("adb"):
             cmd = [found]
         else:
-            raise FileNotFoundError("未找到可用的 adb 或 tools/waydroid_adb.py")
+            raise FileNotFoundError("未找到可用的 adb")
     if serial and serial != "waydroid":
         cmd.extend(("-s", serial))
     return cmd
@@ -105,7 +102,7 @@ def _install_and_launch(apk_path: Path, *, adb_bin: str | None, serial: str | No
     receipt = _verify_signed_apk(apk_path)
     adb = _resolve_install_adb(adb_bin, serial)
     # Waydroid 包装脚本只接受 install <文件>，SDK adb 支持 -r。
-    options = [] if Path(adb[-1]).name == "waydroid_adb.py" else ["-r"]
+    options = ["-r"]
     ort_service = apk_path.parent / "fl-ort-x86_64.apk"
     if receipt.get("ort_service_apk") and ort_service.is_file():
         abis = subprocess.run(

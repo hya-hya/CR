@@ -26,7 +26,7 @@ def resolve_adb(explicit: str | None = None, *, sdk_only: bool = False) -> list[
     if explicit:
         return [explicit]
     env_adb = os.environ.get("CR_ADB")
-    if env_adb and not (sdk_only and Path(env_adb).name == "waydroid_adb.py"):
+    if env_adb:
         return [env_adb]
     config = load()
     sdk_adb = resolve_tool(config["android_sdk"] / "platform-tools", "adb", ".exe")
@@ -34,9 +34,6 @@ def resolve_adb(explicit: str | None = None, *, sdk_only: bool = False) -> list[
         return [str(sdk_adb)]
     if found := shutil.which("adb"):
         return [found]
-    waydroid_adb = ROOT.parent / "tools/waydroid_adb.py"
-    if not sdk_only and waydroid_adb.is_file():
-        return [sys.executable, str(waydroid_adb)]
     raise FileNotFoundError("未找到 adb，请通过 --adb 指定或配置 ANDROID_HOME")
 
 

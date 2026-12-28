@@ -171,7 +171,7 @@ def attested_rotation_end(frames: list[LiveFrame], start: int, costs: dict[int, 
 
 
 def load_native_replay(path: Path) -> LiveReplay:
-    from memreader.core import normalize_frame
+    from memreader.frames import normalize_frame
 
     rows = []
     for r in read_jsonl(path):

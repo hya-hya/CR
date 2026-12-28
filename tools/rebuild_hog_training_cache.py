@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 
 from native_runner.contracts import ActionKind
-from native_runner.crx_engine.re.hog_il_produce import (
+from native_runner.training.v4.hog_shards import (
     DATASET, EXPERT_TIMING, HogLaneResult, _flip_action, _swap_episode, issue_timed_actions, write_hog_shard,
 )
 from native_runner.match_factory import NATIVE_GAMEPLAY_END_TICK

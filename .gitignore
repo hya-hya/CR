@@ -1,0 +1,78 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+/runs/
+/training_replays/
+/wandb/
+/evaluations/
+/.runtime/
+/.audit/
+/builds/
+/build/
+/user-provided/
+
+# Local deployment configuration; publish only the blank template.
+.env
+.env.*
+!.env.example
+
+# Generated native binaries
+/native_runner/probe/out/
+*.apk
+*.so
+
+# Model and dataset outputs
+*.pt
+*.safetensors
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.parquet
+
+# Local signing keys
+*.keystore
+*.jks
+*.keystore.pass
+
+# Generated machine-specific reports and evidence
+/artifacts/
+/native_runner/artifacts/
+
+# OS/editor
+Thumbs.db
+.DS_Store
+.idea/
+
+# 本机训练权重及其清单
+/checkpoints/
+
+/intl-runtime*.json
+
+# FL Royale 本地构建环境、配置与产物
+/fl_royale/build.local.json
+/fl_royale/.venv
+/fl_royale/build/
+/fl_royale/dist/
+/fl_royale/user-provided/
+/fl_royale/android_runtime_smoke/.gradle/
+/fl_royale/android_runtime_smoke/localapp/build/
+/fl_royale/android_runtime_smoke/local.properties
+
+# 本地生成的国际服卡表
+/native_runner/data/competitive_intl/*
+!/native_runner/data/competitive_intl/README.md
+!/native_runner/data/competitive_intl/char_table_live.json
+!/native_runner/data/competitive_intl/proj_table_live.json
+/native_runner/crx_engine/card_logic_map.json
+
+# 本地对局、账号记录和内存转储
+*.bin
+*.o
+*.jsonl

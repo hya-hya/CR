@@ -4,7 +4,7 @@
 user_interface / royaleapi_replay / crx_env 共用的纯数据部分，
 抽到本模块后 V4 socket 协议层整体删除。
 
-语义锚定真实 libg.so（16.635 实测定案，见 crx_engine/FINDINGS.md）：
+语义锚定真实 libg.so（16.635 实测定案）：
 land = cmd.t + LIVE_COMMAND_AGE_TICKS；部署窗沿 FIRST_PLAYABLE_TICK；
 pd 打包位 = form[0:4) | deckSlot+1[22:28) | cost[28:32)。
 """

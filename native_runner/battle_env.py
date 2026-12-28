@@ -1307,7 +1307,7 @@ class BattleEnvV1:
             item = snapshot.at_slot(int(raw_item["slot"]))
             if item is None:
                 # 活对象槽位为 None 只可能来自 synth 的刻意词表过滤（raw null
-                # 行已被上方闸过）——与部署侧 natobs 原位 null 化同口径：
+                # 行已被上方闸过）——与部署侧 原位 null 化同口径：
                 # 实体整体不可见，不构成 slot 错位。
                 continue
             canonical_id = (

@@ -51,7 +51,7 @@ def run_offline_match(
     if actor_owner not in (0, 1) or speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("model owner must be 0 or 1 and speed must be a supported native render speed")
     if native is None:
-        raise RuntimeError("offline match 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
+        raise RuntimeError("offline match 需要无界面引擎实例（socket 协议层已退役）")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     loaded = load_policy_v4(checkpoint, device=device)
     if should_stop():

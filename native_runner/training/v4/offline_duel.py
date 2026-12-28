@@ -29,7 +29,7 @@ def run_ai_duel(
     if speed not in NATIVE_RENDER_SPEEDS:
         raise ValueError("unsupported native render speed")
     if native is None:
-        raise RuntimeError("offline duel 需要 CrxEnv headless 引擎实例（socket 协议层已退役）")
+        raise RuntimeError("offline duel 需要无界面引擎实例（socket 协议层已退役）")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     first = load_policy_v4(checkpoints[0], device=device)
     second = (

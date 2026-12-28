@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from native_runner.contracts import ActionKind, ActionV1, TargetKind
-from native_runner.crx_engine.re.hog_il_produce import _lane_window, issue_timed_actions
+from native_runner.training.v4.hog_shards import _lane_window, issue_timed_actions
 from native_runner.tests.test_training_v4_model import _batch, _model
 from native_runner.tests.test_training_v4_ppo_expert_bc import _one_action, _wait_actions
 from native_runner.training.v4 import training_core

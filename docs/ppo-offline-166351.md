@@ -6,4 +6,4 @@
 ./.venv/bin/python -m tools.verify_ppo_fl16 --out artifacts/ppo/my-run
 ```
 
-结果用于归档复核。国际服实战逐拍一致性使用 [实战存档逐拍验收](../README.md#实战存档逐拍验收)。
+结果用于归档复核。不用于推断真人对战表现。

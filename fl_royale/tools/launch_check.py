@@ -98,8 +98,6 @@ def launch(apk: Path, *, adb_bin: str | None, serial: str | None, with_engine: b
     if start_client and not with_engine:
         raise ValueError("启动原始客户端需要包含 ARM64 引擎的自检包")
     adb = resolve_adb(adb_bin, sdk_only=True)
-    if Path(adb[-1]).name == "waydroid_adb.py":
-        raise ValueError("自检需要 SDK adb 的进程日志支持，请用 --adb 指定 platform-tools/adb")
     serial = serial or os.environ.get("CR_ADB_SERIAL")
     if serial == "waydroid":
         serial = os.environ.get("CR_ADB_REAL_SERIAL")

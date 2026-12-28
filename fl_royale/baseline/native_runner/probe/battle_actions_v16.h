@@ -69,7 +69,7 @@ bool read_player_state(void *world, std::int32_t owner, PlayerStateView *out, Re
   out->account_id_low = read_field<std::uint32_t>(out->identity, 0x04);
   out->elixir_raw = read_field<std::int32_t>(out->player, 0x2f8);
   out->crowns_raw = 0;
-  // 16.635.1 实锤（0x01094d2c / crx_engine/env.py）：hand=+0x210, cycle=+0x220
+  // 16.635.1 实锤（0x01094d2c）：hand=+0x210, cycle=+0x220
   return read_native_vector(out->deck, 0x20, kMaxDeckCards, &out->deck_slots, readable) &&
          read_native_vector(out->player, 0x210, kMaxHandCards, &out->hand, readable) &&
          read_native_vector(out->player, 0x220, kMaxCycleCards, &out->cycle, readable);

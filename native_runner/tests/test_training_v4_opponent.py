@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from native_runner.crx_engine.re.hog_il_produce import HogLaneResult, write_hog_shard
+from native_runner.training.v4.hog_shards import HogLaneResult, write_hog_shard
 from native_runner.tests.test_training_v4_lane_graph import _OPTIONS, _example, _grads, _reference
 from native_runner.tests.test_training_v4_model import _batch, _catalog
 from native_runner.tests.test_training_v4_rebuild import _sequence
